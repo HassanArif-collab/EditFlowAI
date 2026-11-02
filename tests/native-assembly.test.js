@@ -15,6 +15,17 @@ function native() {
   return {sandbox,seq,run:opts=>JSON.parse(sandbox.clipManager.processEDLOps(opts))};
 }
 
+test('full media paths never resolve to an earlier same-filename clip in another bin',()=>{
+  const n=native();
+  n.sandbox.ProjectItemType={BIN:2};
+  const wrong={type:1,name:'C4182.MP4',getMediaPath:()=> 'D:/other/C4182.MP4'};
+  const correct={type:1,name:'C4182.MP4',getMediaPath:()=> 'D:/brand/raw/C4182.MP4'};
+  const children=items=>Object.assign(items,{numItems:items.length});
+  n.sandbox.app.project.rootItem={children:children([{type:2,children:children([wrong])},correct])};
+  assert.equal(n.sandbox.clipManager.findProjectItem('D:\\brand\\raw\\C4182.MP4'),correct);
+  assert.equal(n.sandbox.clipManager.findProjectItem('D:/missing/C4182.MP4'),null);
+});
+
 test('changed project blocks every operation before editing',()=>{
   const n=native();
   const result=n.run({expected_project_path:'D:/other/video.prproj',ops:[{action:'ensure_bin'}]});

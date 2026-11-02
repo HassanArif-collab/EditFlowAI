@@ -480,16 +480,3 @@
   font-weight: 600;
 }
 
-.cc-stage.cc-stage-collapsed {
-  min-height: 36px !important;
-  height: 36px !important;
-  padding: 4px 8px !important;
-  background: #141414 !important;
-  border-bottom: 1px solid var(--cc-line) !important;
-}
-.cc-preview-collapsed-banner {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 100%;
-}

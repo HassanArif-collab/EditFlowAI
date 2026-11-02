@@ -1,4 +1,4 @@
-﻿/**
+/**
  * captions-view.js — EditFlow Captions Studio for Premiere Pro.
  *
  *   Transcript → Style → Motion → Export
@@ -518,25 +518,37 @@ function updatePreviewToggleBtn() {
   if (!btn) return;
   btn.classList.toggle('cc-on', !S.previewOpen);
   btn.title = S.previewOpen ? 'Hide preview' : 'Show preview';
-  btn.innerHTML = icon(S.previewOpen ? 'eye' : 'eyeOff');
+  if (!S.previewOpen) {
+    btn.innerHTML = `${icon('eyeOff')}<span class="cc-preview-label" style="font-size:11px;margin-left:4px;font-weight:600;">Show Preview</span>`;
+    btn.style.width = 'auto';
+    btn.style.padding = '0 8px';
+  } else {
+    btn.innerHTML = icon(S.previewOpen ? 'eye' : 'eyeOff');
+    btn.style.width = '';
+    btn.style.padding = '';
+  }
 }
 
 function layoutPreview() {
   const stage = $('#cc-stage');
   const cv = $('#cc-canvas');
   if (!stage || !cv) return;
+  const wrap = $('#cc-canvas-wrap');
+  const resizer = $('#cc-stage-resizer');
 
   stage.classList.remove('hidden');
   stage.classList.toggle('cc-stage-collapsed', !S.previewOpen);
-  const resizer = $('#cc-stage-resizer');
   if (resizer) resizer.classList.toggle('hidden', !S.previewOpen);
 
   updatePreviewToggleBtn();
 
   if (!S.previewOpen) {
     stage.style.height = '0px';
+    if (wrap) wrap.style.display = 'none';
     return;
   }
+
+  if (wrap) wrap.style.display = 'block';
 
   const rootH = (root && root.clientHeight > 0) ? root.clientHeight : (window.innerHeight || 600);
   const userH = S.previewHeight || (S.settings && S.settings.previewHeight);
@@ -1622,8 +1634,8 @@ function tabStyle() {
         ['custom', 'Custom', 'Choose specifically which punctuation to keep'],
       ])}
       <div class="cc-punct-sub cc-sub-ctls${st.punctuation === 'custom' ? '' : ' hidden'}">
-        ${ctlToggle('style.punctCommas', 'Keep commas & inner pauses', 'Preserves , ; : (and Urdu ╪î ╪¢)')}
-        ${ctlToggle('style.punctDots', 'Keep sentence-ending dots', 'Preserves . … (and Urdu █ö)')}
+        ${ctlToggle('style.punctCommas', 'Keep commas & inner pauses', 'Preserves , ; : (and Urdu ، ؛)')}
+        ${ctlToggle('style.punctDots', 'Keep sentence-ending dots', 'Preserves . … (and Urdu ۔)')}
         ${ctlToggle('style.punctExpressive', 'Keep ? and !', 'Preserves question marks and exclamations')}
       </div>`)}
     ${section('Colour', `<div class="cc-swatches">
@@ -2677,7 +2689,7 @@ function onAction(act, el) {
     case 'w-custom-emoji': {
       const w = S.words[S.sel];
       if (!w) break;
-      const val = prompt('Enter an emoji for this word (e.g. ≡ƒöÑ, ≡ƒÆ░, ≡ƒÜÇ, or leave empty to clear):', w.emoji || '');
+      const val = prompt('Enter an emoji for this word (e.g. 🔥, 💰, 🚀, or leave empty to clear):', w.emoji || '');
       if (val !== null) {
         snapshot();
         if (val.trim()) w.emoji = val.trim();

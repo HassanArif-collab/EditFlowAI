@@ -839,7 +839,9 @@ clipManager = (function() {
                 try {
                     var itemPath = item.getMediaPath ? item.getMediaPath() : "";
                     if (itemPath && _normPath(itemPath) === targetNorm) return item;
-                    if (targetFile && item.name && _fileName(item.name) === targetFile) return item;
+                    // A supplied path must match that path. An earlier same-name
+                    // item in another bin is not a substitute for the requested file.
+                    if (targetNorm.indexOf('/') < 0 && targetFile && item.name && _fileName(item.name) === targetFile) return item;
                 } catch (e) {}
             }
         }
