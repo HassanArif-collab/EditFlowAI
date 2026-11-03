@@ -30,6 +30,9 @@ Alpha talking-head overlays use the lower safe band; a full-screen interlude wit
 a visible speaker needs opaque footage/graphics so the alpha fitter does not shrink
 it. Load the actual brand's style; old example brands are not production defaults.
 Keep replies to changed facts, artifact paths, counts and actionable failures.
+For actual final-picture QA use `scripts/inspect_sequence.py` and read
+`D:/AI_VIDEO_AUTOMATION/EditFlowAI/docs/agent-production-qa.md`. Source thumbnails
+and separately composited graphics do not prove the final Premiere picture.
 Details: `D:/AI_VIDEO_AUTOMATION/EditFlowAI/docs/agent-workflow.md`.
 <!-- editflow-efficient-production:end -->'''
 backup_root = repo / 'data/output/controller-skill-backups' / datetime.now().strftime('%Y%m%d-%H%M%S')
