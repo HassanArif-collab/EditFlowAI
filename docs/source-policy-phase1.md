@@ -1,5 +1,10 @@
 # Source registry and policy previews — Phase 1
 
+This records the original full-policy foundation milestone. A later, smaller
+[folder/bin visual selector](plans/basic-visual-library.md) is implemented using
+this registry. That does not complete the broader speech/reference-policy rollout.
+See [current status](current-status.md) for the distinction.
+
 The registry stores source permissions and provenance in the existing SQLite
 database. It does not duplicate the visual description index or the transcript
 cache. The source type (`folder` or `premiere_bin`) is separate from its role

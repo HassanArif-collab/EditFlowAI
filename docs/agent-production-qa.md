@@ -15,7 +15,7 @@ Reuse existing source/graphics manifests before searching or making utilities.
 
 The sequence must already be active; another target fails without switching it.
 Default capture samples all video-track midpoints and overlay boundaries. Each
-batch is capped at24frames and always includes the ending. For
+batch is capped at 24 frames; the first page prioritizes the ending when paginated. For
 targeted checks use `--times 2.7 8.5 15.3 21.1 27.5`. The helper restores the
 playhead via the existing capture API and never trims/assembles/saves the project.
 Read the returned manifest/contact-sheet paths, then visually open the sheet. Only genuine

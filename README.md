@@ -4,6 +4,29 @@
 
 EditFlow AI is a high-performance, local-first workflow extension for Adobe Premiere Pro (2023–2026). It integrates automated speech transcription, intelligent retake analysis, script-aligned rough cutting, and a modern WYSIWYG animation engine for word-by-word animated captions.
 
+## Start here
+
+The system includes the Premiere panel, a local backend, project-specific script
+and media libraries, and tools for external editing agents. New users should start
+with the [documentation index](docs/README.md).
+
+| You want to… | Read |
+|---|---|
+| Understand the system, brands, projects and folders | [System guide](docs/system-guide.md) |
+| Start the installed system or resolve an error | [Setup and operations](docs/setup-and-operations.md) |
+| Direct an agent through a production | [Agent workflow](docs/agent-workflow.md) and [controller skill](skills/editflow-controller/SKILL.md) |
+| Change or maintain the code | [Architecture](ARCHITECTURE.md) and [developer guide](docs/developer-guide.md) |
+| Check implemented features, preview features and remaining limits | [Current status](docs/current-status.md) |
+
+Antigravity directs the current production workflow and delegates graphics to
+OpenCode. Other agents can use the same maintained MCP/CLI interfaces. Script
+preparation, assembly, native picture inspection, speech listening and export are
+separate stages; a successful assembly does not certify a finished video.
+
+The basic folder/bin visual selector is implemented. The larger raw-dialogue,
+visual and reference source-policy rollout remains partial. See the status page
+before treating an older plan as an available feature.
+
 ---
 
 ## What's New in Version 3.0 (Captions Studio 3.0)
@@ -15,9 +38,10 @@ EditFlow AI is a high-performance, local-first workflow extension for Adobe Prem
 - **Center-Pinned Box Resizing & Center Snap**: Freely resize both width and vertical height with center-anchored scaling and snap to 50% midpoint.
 - **Sequence Video Frame Preview**: Preview captions overlaid directly on top of the actual video frame at your playhead position.
 - **Smart Punctuation Controls**: Switch between Full, Soft, None, No-Dots mode, or customize individual punctuation marks.
-- **Zero Skipped Sentences**: Speech-accurate sentence grouping eliminates word drops and unnatural pauses.
+- **Sentence Grouping**: Word-timed caption grouping; speech accuracy and joins still require review.
 
-See the complete release notes in [CHANGELOG.md](file:///C:/Users/Hassan%20Arif/.gemini/antigravity/worktrees/EditFlowAI/fix_transcription_cache_bug/CHANGELOG.md).
+See the release notes in [CHANGELOG.md](CHANGELOG.md) and the recent
+[agent workflow releases](docs/antigravity-workflow-releases.md).
 
 ---
 
@@ -68,6 +92,9 @@ the agent commands and migration behavior.
 - **Backend**: Python 3.10+ FastAPI service running locally on `localhost:8765`.
 - **Panel**: Adobe CEP HTML5 panel (Chromium/Node.js mixed context) with ES modules and no build step.
 - **Premiere Bridge**: ExtendScript (`.jsx`) communicating via Adobe's CSInterface API.
+- **Agent tools**: `backend/mcp_server.py` and `scripts/editflow_cli.py` expose the
+  shared production services. Installed agent helpers load maintained repository
+  code. See [ARCHITECTURE.md](ARCHITECTURE.md) for the current boundaries.
 
 ---
 
@@ -118,7 +145,9 @@ This project follows [Semantic Versioning](https://semver.org/):
 - **v2.0.0**: Captions Studio 2.0 — WYSIWYG animation canvas, word-level timing, Review & Cut Assistant.
 - **v1.0.0**: Initial release — FastAPI backend, Whisper integration, and Premiere Pro panel.
 
-For detailed changes, refer to [CHANGELOG.md](file:///C:/Users/Hassan%20Arif/.gemini/antigravity/worktrees/EditFlowAI/fix_transcription_cache_bug/CHANGELOG.md).
+For detailed changes, refer to [CHANGELOG.md](CHANGELOG.md). The
+[current status](docs/current-status.md) separates implemented behavior from plans
+and records the limits of the latest live benchmark.
 
 ---
 
