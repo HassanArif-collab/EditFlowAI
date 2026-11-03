@@ -167,6 +167,7 @@ class AssembledScriptPlan:
     combine_mode: str = "MONTAGE"
     cuts: List[AssembledCut] = field(default_factory=list)
     broll_clips: List[BrollPlacement] = field(default_factory=list)
+    reviewed_media: List[Dict[str, Any]] = field(default_factory=list)
     markers: List[Dict[str, Any]] = field(default_factory=list)
     captions: List[Dict[str, Any]] = field(default_factory=list)
     summary: Dict[str, Any] = field(default_factory=dict)
@@ -192,6 +193,7 @@ class AssembledScriptPlan:
             "combine_mode": self.combine_mode,
             "cuts": [c.to_dict() for c in self.cuts],
             "broll_clips": [b.to_dict() for b in self.broll_clips],
+            "reviewed_media": self.reviewed_media,
             "markers": self.markers,
             "captions": self.captions,
             "summary": self.summary,
@@ -845,7 +847,7 @@ class ScriptAssemblyService:
             script_path = str(p.resolve())
             script_id = p.stem
             title = p.name
-            with open(script_input, "r", encoding="utf-8", errors="ignore") as f:
+            with open(script_input, "r", encoding="utf-8-sig") as f:
                 content = f.read()
             from .agent_script_package import load_package
             package_info = load_package(script_path)
@@ -857,7 +859,7 @@ class ScriptAssemblyService:
         stale_package = bool(package_info and not package_info[2])
         if stale_package:
             script_path = package_info[1]
-            content = Path(script_path).read_text(encoding="utf-8")
+            content = Path(script_path).read_text(encoding="utf-8-sig")
         if script_path:
             heading = re.search(r"(?m)^#\s+(.+)$", content)
             if heading:
@@ -871,7 +873,7 @@ class ScriptAssemblyService:
                 raise ValueError("The execution sidecar belongs to another brand.")
             project_folder, brand, title = package.project_folder, package.brand, package.title
             script_path = markdown_path
-            content = Path(markdown_path).read_text(encoding="utf-8")
+            content = Path(markdown_path).read_text(encoding="utf-8-sig")
             variants = []
             for version in package.variants:
                 cursor = 0.0
@@ -1322,7 +1324,8 @@ class ScriptAssemblyService:
         ops.append({"action": "ensure_bin", "bin_name": "_EditFlow Raw"})
 
         # Collect unique media files to import
-        all_source_files = sorted({c.source_file for c in plan.cuts if c.source_file} | {b.source_file for b in plan.broll_clips if b.source_file})
+        all_source_files = sorted({c.source_file for c in plan.cuts if c.source_file} | {b.source_file for b in plan.broll_clips if b.source_file}
+                                  | {p["source_file"] for p in plan.reviewed_media if p.get("source_file")})
         for fpath in all_source_files:
             ops.append({
                 "action": "import_file",
@@ -1394,6 +1397,20 @@ class ScriptAssemblyService:
                 "fit_mode": "contain" if broll.is_still else "fill",
                 "zoom": 1.0,
                 **broll.framing,
+            })
+
+        # Reviewed overlays and music use this same batch builder. Preparation has
+        # already checked their exact ranges/revisions and snapped their frames.
+        for placement in plan.reviewed_media:
+            music = placement["kind"] == "music"
+            ops.append({
+                "action": "add", "mediaPath": placement["source_file"],
+                "startTime": placement["timeline_start"], "inPoint": placement["source_in"],
+                "outPoint": placement["source_out"],
+                "video_track_index": -1 if music else placement.get("track", 1),
+                "audio_track_index": placement.get("track", 2) if music else -1,
+                "preserve_linked_audio": False, "single_channel_dialogue": False,
+                **placement.get("framing", {}),
             })
 
         ops.append({"action": "endUndoGroup"})

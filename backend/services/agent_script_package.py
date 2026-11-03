@@ -7,6 +7,20 @@ import json
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
+def markdown_revision(script_path: str) -> str:
+    """Hash decoded Markdown using the same universal newline normalization everywhere."""
+    return hashlib.sha256(Path(script_path).read_text(encoding="utf-8-sig").encode("utf-8")).hexdigest()
+
+
+def read_json_file(path: str | Path):
+    """Report the actual filename and parser location for agent-authored JSON."""
+    path = Path(path)
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in {path} at line {exc.lineno}, column {exc.colno}: {exc.msg}") from exc
+
+
 class AgentCut(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: Literal["recorded_dialogue", "generated_narration", "graphic", "visual"] = "recorded_dialogue"
@@ -66,8 +80,35 @@ def load_package(script_path: str):
         package_path = path.with_suffix(".editflow.json")
     if not package_path.is_file():
         return None
-    package = AgentScriptPackage.model_validate(json.loads(package_path.read_text(encoding="utf-8-sig")))
+    package = AgentScriptPackage.model_validate(read_json_file(package_path))
     if not markdown.is_file():
         raise ValueError(f"The execution sidecar needs its readable script: {markdown}")
-    revision = hashlib.sha256(markdown.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+    revision = markdown_revision(str(markdown))
     return package, str(markdown.resolve()), revision == package.script_revision
+
+
+def write_script_package(project_folder: str, script_path: str, package) -> str:
+    """Serialize links beside the current Markdown; never hand-interpolate JSON strings."""
+    from .project_scripts import resolve_project_folder
+    project = resolve_project_folder(project_folder)
+    script = Path(script_path).resolve()
+    if not script.is_file() or script.suffix.lower() != ".md":
+        raise ValueError(f"A readable Markdown script is required: {script}")
+    from .brand_context import project_context
+    context = project_context(str(project))
+    owned = {Path(row["full_path"]).resolve() for row in context["scripts"]}
+    if not script.is_relative_to(project) and script not in owned:
+        raise ValueError("The script does not belong to the selected project.")
+    data = package.model_dump() if isinstance(package, AgentScriptPackage) else dict(package)
+    if data.get("project_folder") and Path(data["project_folder"]).resolve() != project:
+        raise ValueError("The execution sidecar belongs to another project.")
+    if data.get("brand") and context["brand"] and data["brand"].casefold() != context["brand"].casefold():
+        raise ValueError("The execution sidecar belongs to another brand.")
+    data.update(project_folder=str(project), brand=context["brand"] or data.get("brand", ""),
+                script_revision=markdown_revision(str(script)))
+    validated = AgentScriptPackage.model_validate(data)
+    target = script.with_suffix(".editflow.json")
+    temporary = target.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(validated.model_dump(), ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    temporary.replace(target)
+    return str(target)
