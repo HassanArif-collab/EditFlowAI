@@ -214,6 +214,7 @@ def _call_premiere_rpc(
     target: str = "extendscript",
     timeout: float = 30.0,
     queue_if_offline: bool = False,
+    request_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Dispatch a live command to Adobe Premiere Pro via the EditFlow WebSocket bridge."""
     body = {
@@ -223,6 +224,8 @@ def _call_premiere_rpc(
         "timeout": timeout,
         "queue_if_offline": queue_if_offline,
     }
+    if request_id:
+        body["request_id"] = request_id
     return _http_request("POST", "/api/premiere/rpc", body=body, timeout=timeout + 5.0)
 
 
@@ -842,11 +845,76 @@ for _tool in TOOLS:
 
 # ── Tool Execution Dispatcher ─────────────────────────────────────────────────
 
+_target_properties = {
+    "expected_project_path": {"type": "string", "description": "Exact saved .prproj path."},
+    "sequence_id": {"type": "string", "description": "Exact sequence ID, never a fuzzy name."},
+}
+TOOLS.extend([
+    {"name": "editflow_write_script_package", "description": "Serialize a project script package with the current Markdown revision; avoids handwritten JSON path escapes.",
+     "inputSchema": {"type": "object", "properties": {"project_folder": {"type": "string"}, "script_path": {"type": "string"}, "package": {"type": "object"}},
+                     "required": ["project_folder", "script_path", "package"]}},
+    {"name": "editflow_doctor", "description": "Compact installation, delegation and live bridge diagnostics; no production edits.",
+     "inputSchema": {"type": "object", "properties": {"refresh": {"type": "boolean"}}}},
+    {"name": "editflow_prepare_edit", "description": "Prepare revision-bound source evidence and compiler operations without editing Premiere.",
+     "inputSchema": {"type": "object", "properties": {key: {"type": "string"} for key in
+         ("project_folder", "script_path", "evidence_path", "reviewed_media_path", "output_dir")}, "required": ["project_folder", "script_path"]}},
+    {"name": "editflow_execute_prepared_edit", "description": "Execute one verified prepared plan, recording its request before dispatch; uncertain outcomes are never replayed.",
+     "inputSchema": {"type": "object", "properties": {key: {"type": "string"} for key in
+         ("compiled_plan_path", "expected_project_path", "request_id", "sequence_name")}, "required": ["compiled_plan_path", "expected_project_path"]}},
+    {"name": "premiere_inspect_sequence", "description": "Capture actual native Premiere PNGs with explicit unsampled times; source fallback never passes final-picture QA.",
+     "inputSchema": {"type": "object", "properties": {**_target_properties, "output_dir": {"type": "string"},
+         "times": {"type": "array", "items": {"type": "number"}}, "max_frames": {"type": "integer"}, "cursor": {"type": "integer"}},
+         "required": ["expected_project_path", "sequence_id", "output_dir"]}},
+    {"name": "premiere_save_project", "description": "Save the exact bound project and return a structured result, retaining unknown timeout outcomes.",
+     "inputSchema": {"type": "object", "properties": _target_properties, "required": ["expected_project_path", "sequence_id"]}},
+    {"name": "premiere_export_sequence", "description": "Guarded direct/AME export or verification; queued and unknown never mean completed.",
+     "inputSchema": {"type": "object", "properties": {**_target_properties,
+         "output_path": {"type": "string"}, "preset_path": {"type": "string"},
+         "route": {"type": "string", "enum": ["ame", "direct", "verify"]}, "request_id": {"type": "string"}},
+         "required": ["expected_project_path", "sequence_id", "output_path"]}},
+])
+
 def execute_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     """Execute an MCP tool call and return a structured result dict."""
+    if name == "editflow_doctor":
+        from .services.production_execution import doctor
+        return doctor(args, _http_request, _call_premiere_rpc)
+    if name == "editflow_write_script_package":
+        from .services.edit_preparation import write_script_package
+        try:
+            result = write_script_package(args["project_folder"], args["script_path"], args["package"])
+            return result if isinstance(result, dict) else {"success": True, "package_path": str(result)}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return {"success": False, "error": str(exc)}
+
+    if name == "editflow_prepare_edit":
+        from .services.edit_preparation import prepare_edit
+        try:
+            return prepare_edit(**{key: args[key] for key in ("project_folder", "script_path", "evidence_path", "reviewed_media_path", "output_dir") if key in args})
+        except (OSError, ValueError, TypeError) as exc:
+            return {"success": False, "error": str(exc)}
     boot = ensure_backend_online()
     if not boot.get("online"):
         return {"success": False, "error": boot.get("error", "Backend offline")}
+    if name == "editflow_execute_prepared_edit":
+        from .services.production_execution import execute_prepared_edit
+        return execute_prepared_edit(args, _call_premiere_rpc)
+    if name in ("premiere_inspect_sequence", "premiere_save_project", "premiere_export_sequence"):
+        from .services import premiere_production
+        action = getattr(premiere_production, name.removeprefix("premiere_"))
+        try:
+            result = action(args, _call_premiere_rpc)
+            if name == "premiere_inspect_sequence":
+                # Full state and frame metadata remain in the saved inspection.
+                frames = result.get("frames", [])
+                page_frames = int(result.get("page_frames", 0))
+                return {**{key: value for key, value in result.items()
+                           if key not in {"frames", "sequence", "sample_times", "sampled_times"}},
+                        "frame_paths": [row.get("path") for row in (frames[-page_frames:] if page_frames else [])
+                                        if row.get("success") and row.get("method") == "exportFramePNG"]}
+            return result
+        except (OSError, ValueError, TypeError) as exc:
+            return {"success": False, "error": str(exc)}
 
     if name == "editflow_connect_and_status":
         bridge = _http_request("GET", "/api/premiere/bridge-status")

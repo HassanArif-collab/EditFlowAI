@@ -14,7 +14,9 @@ Alpha quantization noise below 1% opacity is excluded from the visible bounds.
 These checks are cached by asset revision. Write standalone Python utility scripts;
 reuse the existing OpenCode delegation workflow for graphics without duplicate jobs.
 
-1. Run `.venv/Scripts/python.exe scripts/editflow_cli.py status`.
+1. Run `.venv/Scripts/python.exe scripts/editflow_cli.py doctor` once. Installation
+   checks are cached. An offline bridge blocks editing; cached project data is not
+   live identity. Installed controller/plugin scripts load the maintained repository.
 2. Select the actual brand and dated project with `projects --brand "..."` and
    `scripts --project "..." --prepare`. Source footage may remain shared at brand level.
 3. Run `context --project "..." --compact` for bounded counts and source paths, or
@@ -26,21 +28,62 @@ reuse the existing OpenCode delegation workflow for graphics without duplicate j
    provider credits. MCP equivalent: `editflow_project_context`.
 4. Write `<project>/Scripts/<campaign>.md`, including exact quotes and source ranges.
    Explicitly label generated narration, graphics and any footage still required.
-5. Optionally write `<campaign>.editflow.json` beside the Markdown. The schema is
+5. Write `<campaign>.editflow.json` through `editflow_write_script_package`, or
+   `write-package --project "..." --script "..." --input "package.json"`. The writer
+   serializes paths and calculates the Markdown revision; invalid JSON identifies
+   its filename, line and column. The schema is
    [agent-script-package.schema.json](agent-script-package.schema.json). Every cut
    links a real file, its type, and exact source IN/OUT. Alternative versions have
    unique IDs including `primary`. `script_revision` is SHA-256 of the Markdown text
    decoded as UTF-8 and encoded back to UTF-8, with normal text newline normalization.
-6. Compile with `compile-script --project "..." --script "..." --variant primary`.
+6. For production use `prepare-edit --project "..." --script "..." --evidence
+   "speech.json" --reviewed-media "shots.json" --output "..."`. The legacy
+   `compile-script` remains a preview. Preparation saves a compact manifest,
+   immutable compiled plan and frame-aligned operations. It reuses evidence tied
+   to the exact source path, revision and fingerprint. Segment-only timestamps
+   remain unverified and produce no executable production artifact.
    Review cuts, durations, missing assets, narration, graphics and proposed B-roll.
    The API returns the entire intended plan even when sources are missing, but returns
    no executable operations until blocking errors are resolved. A changed Markdown
    revision blocks an outdated execution sidecar. The panel rechecks revisions on apply.
-7. Apply the reviewed plan. Rough cuts create a new sequence; timeline overlays
+7. Apply with `execute-plan --plan "COMPILED_PLAN.json" --project-path "EXACT.prproj"`.
+   This dispatches the compiler operations once. A durable execution receipt prevents
+   another dispatch even if the caller changes request ID. An uncertain outcome
+   requires inspecting that receipt and the live sequence. Rough cuts create a new sequence; timeline overlays
    duplicate the current sequence first. The open Premiere project must match the
    selected dated project. A failure stops later operations and labels a partial
    draft INCOMPLETE. Premiere does not expose a transaction/rollback API for this batch;
    the original sequence remains the reference, and multiple undo steps may be needed.
+
+Speech evidence input is a JSON object with `schema_version: 1` and `cuts`:
+
+```json
+{"cut_index":1,"source_file":"D:/Brand/Raw/speaker.mp4",
+ "source_revision":"SIZE:MTIME_NS","intended_quote":"Don't miss out",
+ "transcript_path":"D:/Brand/Evidence/words.json","excerpt_offset":0,
+ "timing_basis":"absolute","start":1.22,"end":2.6,
+ "words":[{"word":"Don't","start":1.22,"end":1.58},
+          {"word":"miss","start":1.58,"end":1.8},
+          {"word":"out","start":1.8,"end":2.6}]}
+```
+
+Use one item per intended spoken cut, with actual word timestamps. Include adjacent
+words to detect an OUT entering the next sentence. `excerpt_relative` timing adds
+the explicit excerpt offset once. A phrase's first and last words must fit within
+the selected cut; changing only the declared start/end cannot manufacture evidence.
+ASR provenance and final listening approval remain distinct.
+
+Reviewed-media input has `schema_version: 1` and `placements`. Each placement has
+`reviewed: true`, `kind` (`visual`, `graphic`, `music`), absolute `source_file`,
+`source_in`, `source_out`, `timeline_start`, and zero-based `track`. Its `review`
+contains `purpose`, an `inspected_range` covering the selected range, and existing
+`sample_paths` keyed `start`, `mid`, `end` for pictures. Music requires
+`listening_notes` instead of images. Visual/graphic tracks start at1 (V2), music
+at2 (A3). These placements replace automatic B-roll guesses for this plan. A visual
+or music tail uses `ending: true`; dialogue OUT must not be extended to fill it.
+The service blocks uncovered visual intervals, including a narration/music tail.
+Prepared artifacts also guard their evidence, samples, script and sidecar against
+later changes; regenerate a plan after an actual input revision.
 
 Before export or resuming a paused edit, run this read-only check with the saved
 Premiere project path and the exact intended sequence ID:

@@ -391,6 +391,14 @@ captionsManager = (function() {
         options = options || {};
         var seq = app.project ? app.project.activeSequence : null;
         if (!seq) return err("No active sequence");
+        function captureTargetError() {
+            function normalized(value) { return String(value || "").split("\\").join("/").toLowerCase(); }
+            if (options.expected_project_path && normalized(app.project.path) !== normalized(options.expected_project_path)) return "The open Premiere project changed.";
+            if (options.expected_sequence_id && (!app.project.activeSequence || String(app.project.activeSequence.sequenceID) !== String(options.expected_sequence_id))) return "The active sequence changed.";
+            return "";
+        }
+        var targetError = captureTargetError();
+        if (targetError) return err(targetError);
         var zero = 0;
         try { if (seq.zeroPoint) zero = ticksToSec(seq.zeroPoint); } catch (ez) {}
         var playhead = 0;
@@ -413,7 +421,7 @@ captionsManager = (function() {
         try {
             if (typeof qe !== "undefined" && qe && qe.project) {
                 qeSeq = qe.project.getActiveSequence();
-                if (!qeSeq && qe.project.getSequenceAt && qe.project.numSequences) {
+                if (!qeSeq && !options.strict_target && qe.project.getSequenceAt && qe.project.numSequences) {
                     for (var sIdx = 0; sIdx < qe.project.numSequences; sIdx++) {
                         var s = qe.project.getSequenceAt(sIdx);
                         if (s && s.name === seq.name) {
@@ -426,6 +434,8 @@ captionsManager = (function() {
         } catch (eQe) {}
 
         var didMovePlayhead = false;
+        targetError = captureTargetError();
+        if (targetError) return err(targetError);
         if (!usePlayhead && seq.setPlayerPosition) {
             try {
                 seq.setPlayerPosition(ticks);
@@ -474,8 +484,10 @@ captionsManager = (function() {
             if (!targetFolder.exists) try { targetFolder.create(); } catch (_) {}
 
             var cleanDir = targetFolder.fsName.replace(/\\/g, "/");
-            var basePath = cleanDir + "/editflow_seq_frame";
-            var uniqueBasePath = cleanDir + "/editflow_frame_" + (new Date().getTime());
+            // Every attempt uses a new stem. A previous capture's .png.png must
+            // never be mistaken for a newly rendered final-picture frame.
+            var uniqueBasePath = cleanDir + "/editflow_frame_" + (new Date().getTime()) + "_" + Math.floor(Math.random() * 1000000);
+            var basePath = uniqueBasePath;
 
             function findPng(stem) {
                 var checkList = [

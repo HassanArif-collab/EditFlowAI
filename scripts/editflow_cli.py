@@ -31,6 +31,30 @@ def _print_json(data: object) -> None:
     out = json.dumps(data, indent=2, ensure_ascii=False)
     sys.stdout.buffer.write((out + "\n").encode("utf-8"))
     sys.stdout.buffer.flush()
+    if isinstance(data, dict):
+        if data.get("success") is False:
+            raise SystemExit(1)
+        if data.get("validation_status") == "failed":
+            raise SystemExit(2)
+
+
+def cmd_production(args: argparse.Namespace) -> None:
+    mappings = {
+        "write-package": "editflow_write_script_package",
+        "doctor": "editflow_doctor", "prepare-edit": "editflow_prepare_edit",
+        "execute-plan": "editflow_execute_prepared_edit", "inspect-sequence": "premiere_inspect_sequence",
+        "save-project": "premiere_save_project", "export-sequence": "premiere_export_sequence",
+    }
+    payload = {key: value for key, value in vars(args).items() if key not in ("command", "func") and value is not None}
+    if args.command == "write-package":
+        package_file = payload.pop("input")
+        try:
+            payload["package"] = json.loads(Path(package_file).read_text(encoding="utf-8-sig"))
+        except json.JSONDecodeError as exc:
+            _print_json({"success": False, "error": exc.msg, "file": package_file, "line": exc.lineno, "column": exc.colno})
+        except OSError as exc:
+            _print_json({"success": False, "error": str(exc), "file": package_file})
+    _print_json(execute_tool(mappings[args.command], payload))
 
 
 def cmd_status(_args: argparse.Namespace) -> None:
@@ -216,6 +240,42 @@ def build_parser() -> argparse.ArgumentParser:
         description="EditFlow AI ('Maded Flow') & Adobe Premiere Pro Agent Controller CLI",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    writer = sub.add_parser("write-package", help="Serialize a sidecar and normalize its Markdown revision")
+    writer.add_argument("--project", dest="project_folder", required=True)
+    writer.add_argument("--script", dest="script_path", required=True)
+    writer.add_argument("--input", required=True, help="JSON object; prefer the structured MCP writer to avoid manual escaping")
+    writer.set_defaults(func=cmd_production)
+    doctor = sub.add_parser("doctor", help="Compact cached installation and live bridge diagnostics")
+    doctor.add_argument("--refresh", action="store_true")
+    doctor.set_defaults(func=cmd_production)
+    prepare = sub.add_parser("prepare-edit", help="Persist verified source evidence and compiler operations")
+    prepare.add_argument("--project", dest="project_folder", required=True)
+    prepare.add_argument("--script", dest="script_path", required=True)
+    prepare.add_argument("--evidence", dest="evidence_path")
+    prepare.add_argument("--reviewed-media", dest="reviewed_media_path")
+    prepare.add_argument("--output", dest="output_dir")
+    prepare.set_defaults(func=cmd_production)
+    execute = sub.add_parser("execute-plan", help="Execute one guarded prepared artifact without reconstructing its EDL")
+    execute.add_argument("--plan", dest="compiled_plan_path", required=True)
+    execute.add_argument("--project-path", dest="expected_project_path", required=True)
+    execute.add_argument("--sequence-name")
+    execute.add_argument("--request-id")
+    execute.set_defaults(func=cmd_production)
+    for command in ("inspect-sequence", "save-project", "export-sequence"):
+        action = sub.add_parser(command)
+        action.add_argument("--project-path", dest="expected_project_path", required=True)
+        action.add_argument("--sequence-id", required=True)
+        if command == "inspect-sequence":
+            action.add_argument("--output", dest="output_dir", required=True)
+            action.add_argument("--times", nargs="*", type=float)
+            action.add_argument("--max-frames", type=int, default=24)
+            action.add_argument("--cursor", type=int, default=0)
+        if command == "export-sequence":
+            action.add_argument("--output", dest="output_path", required=True)
+            action.add_argument("--preset", dest="preset_path")
+            action.add_argument("--route", choices=["ame", "direct", "verify"], default="ame")
+            action.add_argument("--request-id")
+        action.set_defaults(func=cmd_production)
     context = sub.add_parser("context", help="Export the selected project's existing media, transcripts and verified visual metadata")
     context.add_argument("--project", required=True)
     context.add_argument("--compact", action="store_true", help="Return bounded source paths and counts")
