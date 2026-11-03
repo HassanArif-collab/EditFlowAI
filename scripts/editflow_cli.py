@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import urllib.parse
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -62,8 +61,7 @@ def cmd_compile_script(args: argparse.Namespace) -> None:
 
 
 def cmd_context(args: argparse.Namespace) -> None:
-    ensure_backend_online()
-    _print_json(_http_request("GET", "/api/script-assembly/authoring-context?" + urllib.parse.urlencode({"project_folder": args.project}), timeout=120))
+    _print_json(execute_tool("editflow_project_context", {"project_folder": args.project, "compact": args.compact}))
 
 
 def cmd_script_catalog(args: argparse.Namespace) -> None:
@@ -137,6 +135,11 @@ def cmd_scan_project(args: argparse.Namespace) -> None:
 
 def cmd_sequence_info(args: argparse.Namespace) -> None:
     _print_json(execute_tool("premiere_get_sequence_state", {"compact": not args.full}))
+
+
+def cmd_validate_sequence(args: argparse.Namespace) -> None:
+    _print_json(execute_tool("premiere_validate_sequence", {"expected_project_path": args.project_path,
+        "sequence_id": args.sequence_id, "max_problems": args.max_problems}))
 
 
 def cmd_create_bin(args: argparse.Namespace) -> None:
@@ -215,6 +218,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     context = sub.add_parser("context", help="Export the selected project's existing media, transcripts and verified visual metadata")
     context.add_argument("--project", required=True)
+    context.add_argument("--compact", action="store_true", help="Return bounded source paths and counts")
     context.set_defaults(func=cmd_context)
 
     catalog = sub.add_parser('script-catalog', help='Search a brand\'s project and previous scripts without copying them')
@@ -287,6 +291,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_seq = sub.add_parser("sequence-info", help="Get active Premiere Pro sequence state and playhead")
     p_seq.add_argument("--full", action="store_true", help="Output full uncompacted details")
     p_seq.set_defaults(func=cmd_sequence_info)
+
+    p_validate = sub.add_parser("validate-sequence", help="Read-only validation of an exact project and sequence ID")
+    p_validate.add_argument("--project-path", required=True, help="Exact saved .prproj path")
+    p_validate.add_argument("--sequence-id", required=True, help="Exact target sequence ID; does not change the active sequence")
+    p_validate.add_argument("--max-problems", type=int, default=20)
+    p_validate.set_defaults(func=cmd_validate_sequence)
 
     p_bin = sub.add_parser("create-bin", help="Create a folder/bin (supports nested paths) in Premiere Pro")
     p_bin.add_argument("--name", required=True, help="Bin name or nested path (e.g. 'Brands/RAF/B-Roll')")

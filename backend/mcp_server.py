@@ -474,7 +474,17 @@ TOOLS = [
     {
         "name": "editflow_project_context",
         "description": "Read the dated project's existing media, transcript paths, and verified visuals for external script/storyboard authoring.",
-        "inputSchema": {"type": "object", "properties": {"project_folder": {"type": "string"}}, "required": ["project_folder"]},
+        "inputSchema": {"type": "object", "properties": {"project_folder": {"type": "string"}, "compact": {"type": "boolean", "default": False, "description": "Return bounded references and counts instead of full media/visual arrays."}}, "required": ["project_folder"]},
+    },
+    {
+        "name": "premiere_validate_sequence",
+        "description": "Read-only, live validation of an exact project and sequence ID in one native RPC. Returns counts and bounded problems for offline/missing files, V1 linked camera audio and temporal visual coverage. Unsupported checks are unknown; does not switch sequences.",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        "inputSchema": {"type": "object", "properties": {
+            "expected_project_path": {"type": "string", "description": "Exact saved .prproj path."},
+            "sequence_id": {"type": "string", "description": "Exact sequence ID; names are not accepted."},
+            "max_problems": {"type": "integer", "minimum": 0, "maximum": 100, "default": 20},
+        }, "required": ["expected_project_path", "sequence_id"]},
     },
     {
         "name": "editflow_script_catalog",
@@ -1022,7 +1032,35 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
 
     elif name == "editflow_project_context":
         query = urllib.parse.urlencode({"project_folder": args.get("project_folder", "")})
-        return _http_request("GET", f"/api/script-assembly/authoring-context?{query}", timeout=120)
+        if args.get("compact", False):
+            query += "&compact=true"
+        result = _http_request("GET", f"/api/script-assembly/authoring-context?{query}", timeout=120)
+        if args.get("compact", False) and result.get("success") and not result.get("compact"):
+            # Older live backends ignore the new query parameter. Keep agent output
+            # bounded without restarting a backend that is serving production.
+            if __package__:
+                from .services.agent_context import compact_authoring_context
+            else:
+                from services.agent_context import compact_authoring_context
+            return compact_authoring_context(result)
+        return result
+
+    elif name == "premiere_validate_sequence":
+        project_path = args.get("expected_project_path")
+        sequence_id = args.get("sequence_id")
+        if not isinstance(project_path, str) or not project_path.strip() or not isinstance(sequence_id, str) or not sequence_id.strip():
+            return {"success": False, "error": "expected_project_path and exact sequence_id are required."}
+        try:
+            limit = min(100, max(0, int(args.get("max_problems", 20))))
+        except (TypeError, ValueError, OverflowError):
+            return {"success": False, "error": "max_problems must be an integer between 0 and 100."}
+        # callModule works with existing dispatchers after a module-only reload.
+        # The reader checks the target ID itself so an inactive sequence stays inactive.
+        response = _call_premiere_rpc("callModule", {"module": "sequenceReader", "fn": "validateSequence",
+            "project_path": project_path, "sequence_id": sequence_id, "max_problems": limit}, queue_if_offline=False)
+        if response.get("cached") or response.get("live") is False:
+            return {"success": False, "error": "Validation requires a live Premiere read; cached state cannot validate media or audio links."}
+        return _rpc_value(response)
 
     elif name in ("editflow_script_catalog", "editflow_read_script_reference"):
         reference = name == "editflow_read_script_reference"

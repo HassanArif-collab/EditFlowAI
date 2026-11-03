@@ -17,7 +17,10 @@ reuse the existing OpenCode delegation workflow for graphics without duplicate j
 1. Run `.venv/Scripts/python.exe scripts/editflow_cli.py status`.
 2. Select the actual brand and dated project with `projects --brand "..."` and
    `scripts --project "..." --prepare`. Source footage may remain shared at brand level.
-3. Run `context --project "..."`. Read existing local instructions, transcript files,
+3. Run `context --project "..." --compact` for bounded counts and source paths, or
+   omit `--compact` when the full media/visual context is needed. MCP equivalent:
+   `editflow_project_context` with optional `compact: true` (full remains the default).
+   Read existing local instructions, transcript files,
    speaker cross references, shot logs and the current brief. This command returns
    file paths and verified visual metadata; it does not generate scripts or consume
    provider credits. MCP equivalent: `editflow_project_context`.
@@ -38,6 +41,75 @@ reuse the existing OpenCode delegation workflow for graphics without duplicate j
    selected dated project. A failure stops later operations and labels a partial
    draft INCOMPLETE. Premiere does not expose a transaction/rollback API for this batch;
    the original sequence remains the reference, and multiple undo steps may be needed.
+
+Before export or resuming a paused edit, run this read-only check with the saved
+Premiere project path and the exact intended sequence ID:
+
+```
+.venv/Scripts/python.exe scripts/editflow_cli.py validate-sequence --project-path "D:/Brand/Project/Finals/Edit.prproj" --sequence-id "EXACT-ID" --max-problems 20
+```
+
+MCP equivalent: `premiere_validate_sequence`. It performs one live native read,
+does not activate the target sequence, and refuses another project or an unknown
+sequence ID. `success` means the read succeeded; inspect `checks` and `counts` for
+the validation verdict. Missing/offline file checks exclude known generated graphics
+and adjustment layers. A fileless item is unknown rather than a missing file.
+V1 footage requires a verified native link to source-aligned, enabled audio on A1;
+hosts without the link API report unknown. Temporal visual coverage merges enabled,
+unmuted clips on every video track, so V2 can cover a V1 gap. It does not establish
+rendered black frames, full-frame opaque coverage, audible dialogue, or mixing levels;
+those checks remain unknown and require media/render inspection.
+
+Save a local resume checkpoint after each verified stage. Record the exact target
+project/sequence, current script revision, asset fingerprints, completed stages,
+the one `processEDL` request ID, and any queued export job ID. This small utility
+writes JSON evidence only and makes no Premiere or provider calls:
+
+```
+.venv/Scripts/python.exe scripts/production_checkpoint.py save --output "D:/Brand/Project/Scripts/resume.checkpoint.json" --project-path "D:/Brand/Project/Finals/Edit.prproj" --sequence-id "EXACT-ID" --script "D:/Brand/Project/Scripts/campaign.md" --asset "D:/Brand/Project/Visuals/card.mov" --completed-stage compiled --completed-stage assets_verified --request-id "ONE-BATCH-ID"
+.venv/Scripts/python.exe scripts/production_checkpoint.py verify --checkpoint "D:/Brand/Project/Scripts/resume.checkpoint.json" --max-problems 20
+```
+
+Repeat `--asset` and `--completed-stage` as needed. Use `--export-job-id` for a real
+queued AME job. Existing checkpoints require explicit `--replace`. Script revisions
+use normalized UTF-8 text; asset fingerprints use resolved path, byte size and
+nanosecond modification time to avoid rereading large footage. These fingerprints
+detect normal file revisions, not adversarial changes that preserve size/time.
+Stage names record observed evidence; the helper does not certify a completed edit.
+On resume, verify local fingerprints, read the recorded live sequence, then continue
+only the unfinished work. A changed script or asset requires review/recompilation.
+Reuse the reviewed operations in one `processEDL` batch. Never replay a timed-out
+mutation or launch a second generation/export job without inspecting its outcome.
+
+Keep agent replies bounded: identity and paths, stage/count summary, at most 20
+actionable problems, and omitted counts. Read individual relevant artifacts next;
+avoid printing full transcript, media, visual, or timeline arrays repeatedly.
+
+For Antigravity headless delegation, verify that the selected account supports the
+requested execution mode. A CLI response labelled `SUCCESS` with an empty response
+and `denied_actions` is a blocked run, not a finished production. Add the actual
+brand/project directories to that session's workspace. When the user has authorized
+execution, use documented per-session command/artifact settings that permit that
+work while preserving deny rules; do not change global permissions. Resume the same
+conversation and inspect artifacts before retrying jobs. CLI versions that store
+conversations in SQLite may not produce the legacy transcript.jsonl polled by older
+delegators; inspect bounded status/artifacts instead of dumping the conversation.
+
+Design graphics in the composition where they will be used. Transparent talking-head
+overlays are fitted to the lower face-safe band by the existing policy. Full-screen
+graphic interludes without visible speakers should be delivered as opaque video
+with their intended background, rather than alpha cards that the policy would shrink.
+Review animated previews composited with real footage before a full render. Pixel
+and safe-zone checks do not establish creative quality.
+
+`exportSequence` validates any supplied project/sequence guards, an existing `.epr`
+preset and an absolute output file path whose parent exists. An existing preset
+file still needs encoder compatibility; prefer an explicitly reviewed preset.
+Only a valid nonzero encoder job ID establishes `queued: true`; the response
+returns that ID and requests `startBatch`. Queued means accepted by AME, and the
+batch-start return value is reported as observed. `completed` remains false and
+completion status unknown until encoder completion and the resulting file have
+been verified. A queue/start failure must be inspected before another export.
 
 Recorded dialogue must not be paraphrased into a fake quote. Segment-only transcripts
 do not establish word timing. Reuse the fingerprinted Whisper cache/registry where

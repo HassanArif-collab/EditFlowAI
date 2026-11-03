@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from ..services.script_assembly_service import script_assembly_service, AssembledScriptPlan
 from ..services.media_resolver import media_resolver
+from ..services.agent_context import compact_authoring_context as _compact_authoring_context
 from ..services.project_scripts import (
     ensure_scripts_folder, list_brand_projects, list_project_scripts, resolve_project_folder,
 )
@@ -200,7 +201,7 @@ async def compile_and_generate_ops(req: CompileScriptRequest) -> Dict[str, Any]:
 
 
 @router.get("/authoring-context")
-def authoring_context(project_folder: str = Query(...)) -> Dict[str, Any]:
+def authoring_context(project_folder: str = Query(...), compact: bool = False) -> Dict[str, Any]:
     from ..services.brand_context import project_context
     info = project_context(project_folder)
     with _compile_lock:
@@ -217,7 +218,7 @@ def authoring_context(project_folder: str = Query(...)) -> Dict[str, Any]:
                 transcripts.append(row)
             elif item.file_type in ("video", "audio", "image"):
                 assets.append(row)
-        return {"success": True, **info, "media_root": media_resolver.root_dir,
+        result = {"success": True, **info, "media_root": media_resolver.root_dir,
                 "assets": assets, "transcripts": transcripts,
                 "visuals": visual_library_service.query_items(brand=info["brand"], project_folder=info['project_folder'], limit=5000) if info["brand"] else [],
                 "execution_schema": "docs/agent-script-package.schema.json",
@@ -226,6 +227,12 @@ def authoring_context(project_folder: str = Query(...)) -> Dict[str, Any]:
                     "Quote recorded speech exactly. Label generated narration separately.",
                     "Link real media and exact source ranges in an optional matching .editflow.json sidecar.",
                     "Compile, resolve validation errors, review the storyboard, then build a new sequence."]}
+        if compact:
+            brand_root = Path(info["brand_root"] or info["project_folder"]).resolve()
+            metadata = [str(source) for source in visual_library_service._curated_sources()
+                        if source.resolve().is_relative_to(brand_root)]
+            return _compact_authoring_context(result, metadata)
+        return result
 
 
 @router.get("/project-context")
