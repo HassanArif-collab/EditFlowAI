@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any
 
 from .agent_script_package import load_package, markdown_revision, read_json_file, write_script_package
@@ -336,6 +337,7 @@ def prepare_edit(project_folder: str, script_path: str, evidence_path: str | Non
     The returned object is bounded; full cuts/word evidence/operations live in the
     saved files. No provider, transcription, bridge, import or timeline call occurs.
     """
+    started = time.perf_counter()
     context = project_context(project_folder)
     project = Path(context["project_folder"]).resolve()
     script = Path(script_path).resolve()
@@ -460,6 +462,7 @@ def prepare_edit(project_folder: str, script_path: str, evidence_path: str | Non
     _immutable(operations_path, operations)
     _immutable(manifest_path, manifest)
     return {"success": True, "prepared": True, "executable": not errors, "project_folder": str(project),
+            "elapsed_seconds": round(time.perf_counter() - started, 3),
             "manifest_path": str(manifest_path), "compiled_plan_path": str(compiled_path),
             "operations_path": str(operations_path), "artifact_revision": artifact_revision,
             "script_revision": revision, "counts": manifest["counts"], "verification": verification,

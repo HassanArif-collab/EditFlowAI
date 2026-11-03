@@ -66,3 +66,9 @@ opening a working encoder route, rather than another application-source search.
 
 Track four independent verdicts: structure, picture, speech and export. Record
 unknown/pending explicitly. Passing one does not imply the other three passed.
+For picture sign-off, record each category (relevance, crop, graphics, color,
+ending) with timeline times and actual native frame references. Compare adjacent
+speakers for unnormalized flat/log footage. Describe the actual replaced interval,
+not the nearest unrelated construction sample. A generic "zero defects" verdict
+does not establish these checks. Opaque full-screen graphics and transparent
+talking-head overlays have different placement rules.

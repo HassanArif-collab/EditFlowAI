@@ -37,6 +37,11 @@ equivalents are maintained in that repository. The host supplies the tool namesp
    full selected B-roll ranges at start/middle/end, not merely filenames or tags.
    Listen to intended clause joins. Keep structural, picture, speech and export
    verdicts separate. A successful native call is not creative or audible approval.
+   Record picture observations by category (relevance, crop, graphics, color, ending)
+   with actual timeline times and native frame references. Compare speakers for
+   flat/log versus normalized color. A contact-sheet claim such as "zero defects"
+   without those observations is insufficient. Distinguish opaque full-screen
+   interludes from lower-band overlays; do not claim every graphic is lower-band.
 8. Use `save-project` and `export-sequence` (or their premiere_* MCP equivalents).
    A queued export is pending. Use its recorded job/output for verification. Report
    a known unavailable route once; do not search SDK/app internals during editing.
