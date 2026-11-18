@@ -872,10 +872,27 @@ TOOLS.extend([
          "output_path": {"type": "string"}, "preset_path": {"type": "string"},
          "route": {"type": "string", "enum": ["ame", "direct", "verify"]}, "request_id": {"type": "string"}},
          "required": ["expected_project_path", "sequence_id", "output_path"]}},
+    {"name": "editflow_onboard_agent", "description": "Generate a self-contained agent onboarding prompt pack and verify agent readiness without ingesting the entire repository codebase.",
+     "inputSchema": {"type": "object", "properties": {
+         "brand": {"type": "string", "description": "Target brand name (e.g. 'Jamia Masjid Chicago')"},
+         "project_folder": {"type": "string", "description": "Optional dated project folder path"},
+         "format": {"type": "string", "enum": ["markdown", "json"], "description": "Output format (default: markdown)"},
+         "output_path": {"type": "string", "description": "Optional file path to save the generated prompt pack to"}}}},
 ])
 
 def execute_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     """Execute an MCP tool call and return a structured result dict."""
+    if name == "editflow_onboard_agent":
+        from .services.agent_onboarding import onboard_agent
+        return onboard_agent(
+            args={
+                "brand": args.get("brand"),
+                "project": args.get("project_folder") or args.get("project"),
+                "format": args.get("format", "markdown"),
+                "out": args.get("output_path") or args.get("out"),
+            },
+            execute_tool_fn=execute_tool,
+        )
     if name == "editflow_doctor":
         from .services.production_execution import doctor
         return doctor(args, _http_request, _call_premiere_rpc)

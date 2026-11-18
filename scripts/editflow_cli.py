@@ -84,6 +84,32 @@ def cmd_compile_script(args: argparse.Namespace) -> None:
     }))
 
 
+def cmd_onboard(args: argparse.Namespace) -> None:
+    from backend.services.agent_onboarding import onboard_agent
+    res = onboard_agent(
+        args={
+            "brand": args.brand,
+            "project": args.project,
+            "format": args.format,
+            "out": args.out,
+        },
+        execute_tool_fn=execute_tool,
+    )
+    if args.format == "json":
+        _print_json(res)
+    else:
+        if args.out:
+            _print_json({
+                "success": True,
+                "saved_to": args.out,
+                "brand": res.get("brand"),
+                "bytes": len(res.get("prompt_markdown", "")),
+            })
+        else:
+            sys.stdout.buffer.write((res.get("prompt_markdown", "") + "\n").encode("utf-8"))
+            sys.stdout.buffer.flush()
+
+
 def cmd_context(args: argparse.Namespace) -> None:
     _print_json(execute_tool("editflow_project_context", {"project_folder": args.project, "compact": args.compact}))
 
@@ -276,6 +302,13 @@ def build_parser() -> argparse.ArgumentParser:
             action.add_argument("--route", choices=["ame", "direct", "verify"], default="ame")
             action.add_argument("--request-id")
         action.set_defaults(func=cmd_production)
+    p_onboard = sub.add_parser("onboard", help="Generate turnkey onboarding prompt pack and verify agent readiness without full codebase ingestion")
+    p_onboard.add_argument("--brand", default=None, help="Target brand name (e.g. 'Jamia Masjid Chicago')")
+    p_onboard.add_argument("--project", default=None, help="Target dated project folder path or Finals folder")
+    p_onboard.add_argument("--format", choices=["markdown", "json"], default="markdown", help="Output format (default: markdown)")
+    p_onboard.add_argument("--out", default=None, help="Optional output file path to save the generated prompt pack")
+    p_onboard.set_defaults(func=cmd_onboard)
+
     context = sub.add_parser("context", help="Export the selected project's existing media, transcripts and verified visual metadata")
     context.add_argument("--project", required=True)
     context.add_argument("--compact", action="store_true", help="Return bounded source paths and counts")

@@ -1,70 +1,43 @@
 ---
 name: editflow-controller
-description: Edit project-specific videos through the existing EditFlow Premiere MCP, verified source packages and native picture inspection. Use for production and troubleshooting across brands.
+description: Work with EditFlow projects, transcripts, brand visual libraries, script packages, and Premiere sequences. Use alongside brand-script-formulation for transcription and scriptwriting; use this controller for project discovery, media, packaging, and requested production actions.
 ---
 
-# Maintained EditFlow production controller
+# EditFlow Controller
 
-Use `EDITFLOW_REPO_ROOT` or `D:/AI_VIDEO_AUTOMATION/EditFlowAI` and its
-`.venv/Scripts/python.exe scripts/editflow_cli.py`. These commands and the MCP
-equivalents are maintained in that repository. The host supplies the tool namespace.
+This repository's `skills/` directory is the source of truth for Codex and Antigravity instructions. Pair this skill with `../brand-script-formulation/SKILL.md` whenever the task includes transcription or creative scripting.
 
-1. Run `doctor` once. Read its actual capabilities and entrypoint diagnostics.
-   Keep version checks cached; live project/sequence identity is checked per edit.
-2. Select the dated production project and use `context --project "..." --compact`.
-   Read only relevant brand rules, script, transcripts and indexed shot descriptions.
-   Store scripts in that project's Scripts folder; keep legacy scripts as references.
-3. Save a revision-matched package with `editflow_write_script_package` or
-   `write-package --project "..." --script "..." --input "draft.json"`. The structured
-   MCP writer avoids manual Windows-path quoting. Exact quotes/ranges belong to the
-   actual source, not similarly named files or timecodes from an edited final.
-4. Run `prepare-edit --project "..." --script "..." --evidence "speech.json"
-   --reviewed-media "shots.json" --output "..."`. Retain the manifest and immutable
-   compiled plan paths. Resolve errors; absent word evidence is unverified. See
-   `docs/agent-workflow.md` for the evidence and reviewed-media contracts. Reuse
-   fingerprint/revision-bound evidence; align only missing or disputed excerpts.
-5. Antigravity directs the video and delegates requested graphics to OpenCode.
-   Use `scripts/opencode_dispatch.py` with `create-session`, `dispatch`, compact
-   `session-status` and bounded `wait`. Provider is `opencode`, raw default model is
-   `deepseek-v4.1-flash-free`. Keep one job/request ID. Unknown outcomes require
-   inspection, never redispatch. Review an animated preview over actual footage.
-6. Execute the prepared artifact through `execute-plan --plan "..." --project-path
-   "EXACT.prproj" --sequence-name "NEW review name"`. Use its existing operations
-   and recorded request ID; never rewrite the EDL or assemble clip-by-clip. It creates
-   a new review sequence. Never change an existing user's sequence by inference.
-7. Run `validate-sequence` and `inspect-sequence` with exact project/sequence IDs.
-   Inspect the actual native contact sheet and any remaining capture pages. Review
-   full selected B-roll ranges at start/middle/end, not merely filenames or tags.
-   Listen to intended clause joins. Keep structural, picture, speech and export
-   verdicts separate. A successful native call is not creative or audible approval.
-   Record picture observations by category (relevance, crop, graphics, color, ending)
-   with actual timeline times and native frame references. Compare speakers for
-   flat/log versus normalized color. A contact-sheet claim such as "zero defects"
-   without those observations is insufficient. Distinguish opaque full-screen
-   interludes from lower-band overlays; do not claim every graphic is lower-band.
-8. Use `save-project` and `export-sequence` (or their premiere_* MCP equivalents).
-   A queued export is pending. Use its recorded job/output for verification. Report
-   a known unavailable route once; do not search SDK/app internals during editing.
+## Project setup and context
 
-Camera V1 retains linked native A1 audio and handles. Dedicated narration is A2;
-music uses a separate track. Never strip native camera audio or unlink it for an
-inferred J-cut. Preserve the full intended clause; add an explicit visual/music
-ending rather than extending dialogue into the next sentence to force a duration.
+Use `D:/AI_VIDEO_AUTOMATION/EditFlowAI/.venv/Scripts/python.exe D:/AI_VIDEO_AUTOMATION/EditFlowAI/scripts/editflow_cli.py` or the installed EditFlow MCP tools.
 
-Fit footage proportionally with verified focal coordinates. Over visible talking
-heads, graphics including animation stay Y1350–1720 at1080x1920, excluding faces
-Y300–1350 (scale proportionally for other resolutions). Full-screen interludes
-without a visible speaker should be opaque clips; alpha overlays are fitted to the
-lower band. Use the actual brand's palette/logo, not examples from another brand.
-Captions remain opt-in. Existing Cartesia/Magnific controllers and credentials stay
-in place; generation requires the user's production scope and selected brand voice.
+1. Run `doctor` once to confirm the maintained tools and live bridge. Check project/sequence identity again immediately before any Premiere operation.
+2. Identify the brand and dated project. Use project listing/context tools (`projects`, `context --project ... --compact`; MCP equivalents `editflow_list_projects`, `editflow_project_context`). Read the active brand's `AGENTS.md`, workflow/profile, campaign brief, and relevant script instructions. Brand and campaign rules override generic examples.
+3. Use context paths and the same-brand script catalog. Read only relevant previous scripts; they are references, never evidence for new dialogue. Keep new work in the selected project's returned `paths.scripts` folder.
+4. Inspect project transcripts and source media. Prefer current, revision-matched transcripts and raw/project-owned footage. Check registered brand Visual Library folders and verified shot metadata before proposing visuals. Separate existing assets from generated media and unmade concepts. Do not assert a library asset exists based on its name alone.
+5. If a user names a transcription tool, try that supported route. Otherwise use the configured local EditFlow route. Record actual model/engine and source. Preserve raw transcription separately from reviewed text; follow `brand-script-formulation` for verification and writing.
 
-After two failures of the same setup operation, report the exact blocker and proceed
-with independent work. Use maintained commands instead of inline `python -c`, guessed
-endpoints or editing helper source during production. Custom graphic renderers belong
-to the scoped graphics task. Keep replies to changed facts, paths and actionable
-failures. Save stage evidence immediately; avoid full logs/transcript/project dumps.
+## Script files and packages
 
-Further references: `docs/agent-workflow.md`, `docs/agent-production-qa.md` and
-`docs/agent-script-package.schema.json`. Existing user authorization determines
-whether a reviewed plan may be executed autonomously; do not add approval loops.
+- Markdown is the readable, editable script. Use the established cut-list: source path, source-relative IN/OUT, measured duration, cumulative timeline, speaker, verbatim line or labeled generated VO, and edit notes. Keep all ranges traceable to real source media and transcript evidence.
+- `.editflow.json` is an execution sidecar, not a replacement for Markdown. Create it only when compilation/assembly is requested or the user asks for the package. Use `editflow_write_script_package` or `write-package`; this updates the matching Markdown revision and checks `docs/agent-script-package.schema.json`.
+- For timing-sensitive phrase cuts, use word-level transcript evidence tied to source path and revision. Segment-only timing is approximate and must not be presented as verified. Keep adjacent word evidence to ensure an OUT does not clip a phrase or enter the next sentence.
+- Previous scripts stay references unless explicitly assigned. Do not infer project ownership from dates or move/copy shared scripts without request.
+
+## Respect the requested stage
+
+Treat these as separate stages: transcribe; draft/revise scripts; write package; compile/prepare; assemble a new sequence; create narration/visual assets; save/export. Complete only stages the user requested. A request for scripts does not imply Premiere edits, sequence creation, captions, VO, or generated visuals. Never generate a fixed number of scripts, visual quota, or campaign format unless the brief asks for it.
+
+For a requested compilation, use `prepare-edit` with the script, word evidence, and reviewed-media manifest. Review the prepared artifact, missing sources, exact ranges, and operations. When authorized, execute the prepared plan once to a new review sequence; do not rebuild the EDL clip by clip. Never modify an existing sequence by inference. A timeout is an unknown outcome: inspect its receipt and live sequence before any retry.
+
+## Premiere safety and verification
+
+- Keep linked native camera dialogue on V1/A1 with source handles; generated narration uses A2 and music a separate track. Do not unlink camera audio or infer J-cuts.
+- Fit media proportionally and preserve focal subjects. For 1080x1920 talking heads, keep overlays in Y1350–1720 and clear of faces; full-screen interludes should be opaque footage.
+- Validate and inspect the exact intended sequence. Review native frames for relevance, crop, graphics, color, and ending; listen to clause joins when requested. Structure checks do not prove audible or creative quality.
+- Save/export only when asked. A queued export is not a completed export; verify the resulting file before reporting completion. Preserve exact project/sequence IDs and report unknowns plainly.
+- Captions remain opt-in. Generation services retain their own provider, voice, and credential configuration; never invent a voice or silently invoke paid generation.
+
+## References
+
+Read `docs/agent-workflow.md` for evidence, package preparation, and the single-batch contract; `docs/agent-production-qa.md` for native inspection and QA; `docs/agent-script-package.schema.json` for sidecar fields; and `docs/project-scripts.md` for script ownership/catalog behavior. Plans and historical walkthroughs describe milestones, not necessarily current behavior. Prefer `docs/current-status.md` and live tool results for feature status.

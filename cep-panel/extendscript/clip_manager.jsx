@@ -914,6 +914,18 @@ clipManager = (function() {
             }
         }
 
+        if (mode === "all") {
+            for (var at = 0; at < seq.audioTracks.numTracks; at++) {
+                var aTrack = seq.audioTracks[at];
+                for (var ac = aTrack.clips.numItems - 1; ac >= 0; ac--) {
+                    try {
+                        aTrack.clips[ac].remove(true, true);
+                        removed++;
+                    } catch (eA) {}
+                }
+            }
+        }
+
         return editflowUtils.safeStringify({ success: true, removed: removed });
     }
 

@@ -1,0 +1,17 @@
+{
+  "name": "editflow",
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "description": "Brand-aware video scripting and EditFlow production workflows.",
+  "version": "1.0.0",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "shortDescription": "EditFlow scripting and production",
+        "displayName": "EditFlow",
+        "category": "Productivity",
+        "developerName": "Personal"
+      },
+      "requires_local_executor": true
+    }
+  }
+}
