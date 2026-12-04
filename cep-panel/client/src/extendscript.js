@@ -182,6 +182,10 @@ function addCSXSEventListener(eventType, callback) {
       _csInterface.addEventListener(eventType, callback);
       return true;
     }
+    if (typeof window !== 'undefined' && window.__adobe_cep__ && typeof window.__adobe_cep__.addEventListener === 'function') {
+      window.__adobe_cep__.addEventListener(eventType, callback);
+      return true;
+    }
   } catch (e) {
     console.warn('[extendscript] addCSXSEventListener failed:', e);
   }
@@ -192,6 +196,10 @@ function removeCSXSEventListener(eventType, callback) {
   try {
     if (_csInterface && typeof _csInterface.removeEventListener === 'function') {
       _csInterface.removeEventListener(eventType, callback);
+      return true;
+    }
+    if (typeof window !== 'undefined' && window.__adobe_cep__ && typeof window.__adobe_cep__.removeEventListener === 'function') {
+      window.__adobe_cep__.removeEventListener(eventType, callback);
       return true;
     }
   } catch (_) {}

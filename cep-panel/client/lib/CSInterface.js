@@ -31,6 +31,18 @@
         return path;
     };
 
+    CSInterface.prototype.addEventListener = function(type, listener, obj) {
+        if (global.__adobe_cep__ && typeof global.__adobe_cep__.addEventListener === 'function') {
+            global.__adobe_cep__.addEventListener(type, listener, obj);
+        }
+    };
+
+    CSInterface.prototype.removeEventListener = function(type, listener, obj) {
+        if (global.__adobe_cep__ && typeof global.__adobe_cep__.removeEventListener === 'function') {
+            global.__adobe_cep__.removeEventListener(type, listener, obj);
+        }
+    };
+
     // System path types
     CSInterface.prototype.SYSTEM_PATH = {
         USER_DATA: 'userData',

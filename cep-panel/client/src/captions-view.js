@@ -48,7 +48,7 @@ const DEFAULTS = {
   output: { codec: 'prores' },
   transcribe: { language: 'en', engine: 'auto' },
   ai: {
-    model: 'deepseek-v4.1-flash:cloud',
+    model: '',
     intensity: 'balanced',
     highlightMode: 'replace',
     fixCapitalization: true,
@@ -115,6 +115,7 @@ let lastTick = 0;
 let saveTimer = 0;
 let seqSaveTimer = 0;
 let seqCheckTimer = 0;
+let seqPollInterval = 0;
 let seqCheckInFlight = false;
 let seqEventBound = false;
 let hydratingState = false;
@@ -696,12 +697,14 @@ function openCaptions() {
     renderBody();
     checkSequenceSwitch();
   }
+  startSequenceWatcher();
   requestAnimationFrame(() => layoutPreview());
   if (!lookMutation) reloadLookLibrary();
   loadCaptionAiStatus(false);
 }
 
 function closeCaptions() {
+  stopSequenceWatcher();
   const view = document.getElementById('captions-view');
   if (view) view.classList.add('hidden');
   pickerPath = null;
@@ -821,6 +824,18 @@ async function switchToOverlaySegment(overlayPath) {
   }
 }
 
+function localDraftWordCount(seqId) {
+  if (!seqId || seqId === 'preview') return 0;
+  try {
+    const raw = localStorage.getItem(WORDS_KEY + seqId);
+    if (!raw) return 0;
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.length : 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
 async function refreshSequence(first, { forceHydrate = false } = {}) {
   const prevId = S.seq.id;
   if (inCEP()) {
@@ -849,7 +864,8 @@ async function refreshSequence(first, { forceHydrate = false } = {}) {
         // User switched Premiere sequences while editing — show 1-click confirmation banner
         await flushSequenceState();
         const resolved = await resolveSeqCaptionsFromBackend(nextSeq);
-        S.pendingSwitch = { seq: nextSeq, resolved, dismissed: false };
+        const localDraftCount = (resolved && resolved.found) ? 0 : localDraftWordCount(nextSeq.id);
+        S.pendingSwitch = { seq: nextSeq, resolved, localDraftCount, dismissed: false };
         renderSeqBanner();
         return;
       }
@@ -903,7 +919,8 @@ async function checkSequenceSwitch() {
     await flushSequenceState();
     const nextSeq = seqFromInfo(info);
     const resolved = await resolveSeqCaptionsFromBackend(nextSeq);
-    S.pendingSwitch = { seq: nextSeq, resolved, dismissed: false };
+    const localDraftCount = (resolved && resolved.found) ? 0 : localDraftWordCount(nextSeq.id);
+    S.pendingSwitch = { seq: nextSeq, resolved, localDraftCount, dismissed: false };
     renderSeqBanner();
   } catch (_) {
     // Silent — never disrupt active work on transient CEP errors
@@ -915,6 +932,44 @@ async function checkSequenceSwitch() {
 function scheduleSequenceCheck() {
   clearTimeout(seqCheckTimer);
   seqCheckTimer = setTimeout(() => { checkSequenceSwitch(); }, 350);
+}
+
+async function pollActiveSequenceId() {
+  if (!inCEP() || S.busy || seqCheckInFlight) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
+  const view = document.getElementById('captions-view');
+  if (!view || view.classList.contains('hidden')) return;
+  if (!S.seq || !S.seq.live) return;
+  try {
+    const res = await callCM('activeSequenceId');
+    const curId = res && res.id ? String(res.id) : '';
+    if (!curId) return;
+    if (curId === S.seq.id) {
+      if (S.pendingSwitch) {
+        S.pendingSwitch = null;
+        renderSeqBanner();
+      }
+      return;
+    }
+    if (S.pendingSwitch && S.pendingSwitch.seq && S.pendingSwitch.seq.id === curId) {
+      return;
+    }
+    checkSequenceSwitch();
+  } catch (_) {
+    // Ignore transient errors or pre-reload ExtendScript missing activeSequenceId
+  }
+}
+
+function startSequenceWatcher() {
+  if (seqPollInterval || !inCEP()) return;
+  seqPollInterval = setInterval(() => { pollActiveSequenceId(); }, 1500);
+}
+
+function stopSequenceWatcher() {
+  if (seqPollInterval) {
+    clearInterval(seqPollInterval);
+    seqPollInterval = 0;
+  }
 }
 
 function initSequenceSyncEvents() {
@@ -955,6 +1010,12 @@ function renderSeqBanner() {
     bits.push(mot);
     if (sum.track_name) bits.push(`on ${sum.track_name}`);
     detail = `Found captions: ${bits.join(' · ')}`;
+    ctaLabel = 'Load Captions';
+  } else if (ps.localDraftCount > 0) {
+    const trackHint = (Array.isArray(r.legacy_overlays) && r.legacy_overlays.length)
+      ? ` · clip on ${r.legacy_overlays[0].track_name}`
+      : '';
+    detail = `Found saved draft: ${ps.localDraftCount} words${trackHint}`;
     ctaLabel = 'Load Captions';
   } else if (Array.isArray(r.legacy_overlays) && r.legacy_overlays.length) {
     detail = `Earlier EditFlow clip on ${r.legacy_overlays[0].track_name} (pre-sync — re-transcribe once to save editable state)`;
@@ -2224,7 +2285,7 @@ function loadCaptionAiStatus(refresh = false) {
           S.settings.ai.model = data.default_model;
           saveSettingsSoon();
         }
-        if (S.tab === 'transcript' && S.aiOptionsOpen) renderBody();
+        if (S.tab === 'transcript' && S.editing < 0 && !document.activeElement?.matches('input, textarea, select')) renderBody();
       }
       return data;
     } catch (_) {
@@ -3593,7 +3654,7 @@ function onAction(act, el) {
       } else {
         renderBody();
       }
-      if (S.aiOptionsOpen && !S.aiStatus) loadCaptionAiStatus(false);
+      if (S.aiOptionsOpen) loadCaptionAiStatus(false);
       break;
     }
     case 'ai-refresh-models':

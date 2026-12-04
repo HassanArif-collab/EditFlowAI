@@ -165,6 +165,17 @@ def parse_highlights(raw: str, word_count: int) -> list[dict[str, int]]:
             except Exception:
                 data = None
 
+    # 3. Salvage complete {"i": N, "score": S} objects if num_predict truncated the tail
+    if data is None:
+        salvaged = []
+        for m in re.finditer(r'\{\s*"i"\s*:\s*(\d+)\s*,\s*"score"\s*:\s*(\d+)\s*\}', text):
+            salvaged.append({"i": int(m.group(1)), "score": int(m.group(2))})
+        if not salvaged:
+            for m in re.finditer(r'\{\s*"score"\s*:\s*(\d+)\s*,\s*"i"\s*:\s*(\d+)\s*\}', text):
+                salvaged.append({"i": int(m.group(2)), "score": int(m.group(1))})
+        if salvaged:
+            data = salvaged
+
     if not isinstance(data, list):
         return []
 

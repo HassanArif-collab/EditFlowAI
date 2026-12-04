@@ -873,8 +873,24 @@ captionsManager = (function() {
         }
     }
 
+    /**
+     * Ultra-cheap (<2ms) active sequence ID + name check used by the panel's
+     * background watcher when Premiere doesn't emit onActiveSequenceChanged.
+     * Never iterates tracks, never touches QE.
+     */
+    function activeSequenceId(options) {
+        var seq = (typeof app !== "undefined" && app && app.project) ? app.project.activeSequence : null;
+        if (!seq) return { success: true, id: "", name: "" };
+        return {
+            success: true,
+            id: String(seq.sequenceID || ""),
+            name: String(seq.name || "")
+        };
+    }
+
     return {
         importSRTAsCaptionTrack: importSRTAsCaptionTrack,
+        activeSequenceId: activeSequenceId,
         sequenceInfo: sequenceInfo,
         sequenceCaptionContext: sequenceCaptionContext,
         bindSequenceEvents: bindSequenceEvents,

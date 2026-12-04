@@ -315,3 +315,46 @@ test('Phase 4: AI Fix Text & Auto-Highlight apply edits cleanly and revert in 1 
   mod.undo();
   assert.deepEqual(mod.S.words.map((w) => w.text), ['jamia', 'masjid', 'chicago']);
 });
+
+test('Phase 3 (live-bug regression): banner detects pre-3.1 localStorage draft & CSInterface exposes addEventListener', async () => {
+  const csCode = fs.readFileSync(
+    path.resolve(__dirname, '..', 'cep-panel', 'client', 'lib', 'CSInterface.js'),
+    'utf8'
+  );
+  assert.match(csCode, /CSInterface\.prototype\.addEventListener/);
+  assert.match(csCode, /CSInterface\.prototype\.removeEventListener/);
+
+  const seqA = { id: 'seq-A', name: 'Seq A', width: 1080, height: 1920, fps: 30, duration: 20, overlayClips: [] };
+  const seqLegacy = { id: 'seq-legacy-draft', name: 'Naveed CPA', width: 1080, height: 1920, fps: 30, duration: 55, overlayClips: [] };
+  let active = seqA;
+
+  const { env, mod } = setupCaptions31({
+    inCep: true,
+    callEsImpl: async (_cmd, opts) => {
+      if (opts?.fn === 'activeSequenceId') return { success: true, id: active.id, name: active.name };
+      if (opts?.fn === 'sequenceCaptionContext' || opts?.fn === 'sequenceInfo') return active;
+      return { success: true };
+    },
+    apiPostImpl: async () => ({ found: false, source: 'none', state: null, resolved_overlays: [], legacy_overlays: [] }),
+  });
+
+  // Pre-seed a pre-3.1 localStorage draft for seqLegacy
+  env.localStorage.setItem(
+    'editflow.captions.words.seq-legacy-draft',
+    JSON.stringify([
+      { text: 'If', start: 0.1, end: 0.3 },
+      { text: 'you', start: 0.3, end: 0.5 },
+      { text: 'donate', start: 0.5, end: 0.9 },
+    ])
+  );
+
+  await mod.refreshSequence(true);
+  mod.setWords([{ text: 'Active', start: 0.1, end: 0.3 }]);
+
+  active = seqLegacy;
+  await mod.checkSequenceSwitch();
+  const banner = env.root.querySelector('#cc-seq-banner');
+  assert.ok(!banner.classList.contains('hidden'));
+  assert.match(banner.innerHTML, /Found saved draft: 3 words/);
+  assert.match(banner.innerHTML, /Load Captions/);
+});

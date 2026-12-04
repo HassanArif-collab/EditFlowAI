@@ -958,6 +958,7 @@ class ProviderService:
         if provider_type == ProviderType.OLLAMA.value:
             return await self._ollama_chat(
                 client, provider_id, model, chat_messages, temperature, timeout,
+                max_tokens=max_tokens,
                 response_format=response_format, keep_alive=keep_alive, think=think,
             )
         else:
@@ -969,6 +970,7 @@ class ProviderService:
     async def _ollama_chat(
         self, client: httpx.AsyncClient, provider_id: str, model: str,
         messages: List[Dict], temperature: float, timeout: int,
+        max_tokens: Optional[int] = None,
         response_format: Optional[Any] = None,
         keep_alive: Optional[str] = None,
         think: Optional[bool] = None,
@@ -991,11 +993,16 @@ class ProviderService:
                 continue
             models_tried.append(m)
             cloud = is_ollama_cloud_model(m)
+            opts: Dict[str, Any] = {"temperature": temperature}
+            if max_tokens and max_tokens > 0:
+                opts["num_predict"] = int(max_tokens)
+            if response_format is not None and not cloud:
+                opts["repeat_penalty"] = 1.08
             payload: Dict[str, Any] = {
                 "model": m,
                 "messages": messages,
                 "stream": False,
-                "options": {"temperature": temperature},
+                "options": opts,
             }
             if not cloud:
                 payload["keep_alive"] = keep_alive or "30m"
@@ -1159,7 +1166,11 @@ class ProviderService:
             default_model = installed_cloud[0]["id"]
         elif installed_local_text:
             default_model = installed_local_text[0]["id"]
-        elif self._active_chat_model and not is_vision_only_model(self._active_chat_model):
+        elif (
+            self._active_chat_model
+            and not is_vision_only_model(self._active_chat_model)
+            and (is_ollama_cloud_model(self._active_chat_model) or self._active_chat_model in installed_ids)
+        ):
             default_model = self._active_chat_model
         else:
             default_model = recommended_default

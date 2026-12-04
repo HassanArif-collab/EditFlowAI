@@ -376,6 +376,18 @@ def parse_corrections(raw: str, word_count: int) -> list[dict]:
             except Exception:
                 data = None
 
+    # 3. Salvage complete {"i": N, "to": "..."} objects if num_predict truncated the tail
+    if data is None:
+        salvaged = []
+        for m in re.finditer(r'\{\s*"i"\s*:\s*(\d+)\s*,\s*"to"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}', text):
+            try:
+                to_val = json.loads(f'"{m.group(2)}"')
+            except Exception:
+                to_val = m.group(2)
+            salvaged.append({"i": int(m.group(1)), "to": to_val})
+        if salvaged:
+            data = salvaged
+
     if not isinstance(data, list):
         return []
 
