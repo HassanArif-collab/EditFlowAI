@@ -14,6 +14,7 @@
  */
 import { apiGet, apiPost, apiPut, apiUpload, getBaseUrl } from './api.js';
 import { isExtendScriptAvailable, callExtendScript, addCSXSEventListener } from './extendscript.js';
+import { openColorPicker, closeColorPicker, syncColorPickerValue, recordRecentColor, syncSwatchesFromBackend } from './color-picker.js';
 import * as M from './captions/model.js';
 import { drawFrame, STYLE_DEFAULTS, normalizeHex as _importedNormalizeHex } from './captions/render.js';
 import { BUNDLED, ensureFont, makeMeasurer, listSystemFonts, injectFontStyles, weightName } from './captions/fonts.js';
@@ -705,6 +706,7 @@ function openCaptions() {
 
 function closeCaptions() {
   stopSequenceWatcher();
+  closePicker(false);
   const view = document.getElementById('captions-view');
   if (view) view.classList.add('hidden');
   pickerPath = null;
@@ -1756,9 +1758,14 @@ function closePicker(returnFocus) {
   const trigger = $(`[data-picker="${pickerPath}"]`);
   const box = $(`[data-picker-box="${pickerPath}"]`);
   pickerPath = null;
+  if (typeof closeColorPicker === 'function') {
+    closeColorPicker(false);
+  }
   box?.classList.add('hidden');
   trigger?.setAttribute('aria-expanded', 'false');
-  if (returnFocus) trigger?.focus();
+  if (returnFocus && trigger && typeof trigger.focus === 'function') {
+    try { trigger.focus({ preventScroll: true }); } catch (_) { trigger.focus(); }
+  }
 }
 
 function togglePicker(trigger) {
@@ -1767,10 +1774,29 @@ function togglePicker(trigger) {
   closePicker(false);
   const box = $(`[data-picker-box="${path}"]`);
   const hex = normalizeHex(getPath(S.settings, path));
+  pickerPath = path;
+  if (typeof openColorPicker === 'function') {
+    openColorPicker({
+      anchor: trigger,
+      box,
+      container: root,
+      value: hex,
+      onChange: (nextHex) => applyControlColor(path, nextHex),
+      onCommit: (nextHex) => applyControlColor(path, nextHex),
+      onClose: () => { if (pickerPath === path) pickerPath = null; },
+      getSampleCanvas: () => $('#cc-canvas'),
+      onRequestFrame: async (force) => {
+        if ((force || !S.bgImage) && inCEP()) {
+          await captureSequenceFrame(true);
+        }
+      },
+    });
+    return;
+  }
+  // Fallback for isolated test harnesses without color-picker module
   const palette = ['#ffffff', '#000000', '#ff0000', '#ff9f00', '#ffea00', '#22c55e', '#00e5ff', '#378ef0', '#863dff', '#ff4d9d'];
   box.innerHTML = `<div class="cc-picker-palette">${palette.map((color) => `<button type="button" data-pick-value="${color}" style="background:${color}" aria-label="Select ${color}"></button>`).join('')}</div>
     ${['Red', 'Green', 'Blue'].map((channel, index) => `<label>${channel}<input type="range" min="0" max="255" step="1" value="${parseInt(hex.slice(1 + index * 2, 3 + index * 2), 16)}" data-picker-channel></label>`).join('')}`;
-  pickerPath = path;
   box.classList.remove('hidden');
   trigger.setAttribute('aria-expanded', 'true');
   const bounds = trigger.getBoundingClientRect();
@@ -2349,18 +2375,26 @@ async function runAiFixText({ quietBusy = false } = {}) {
 
     const sampleChanges = (res.changes || []).slice(0, 4).map((c) => `${c.from}→${c.to}`).join(', ');
     const modelTag = res.model ? ` via ${res.model}` : '';
+    const fbNote = res.fallback_from ? ` (Ollama Cloud needed credits — used free local ${res.model})` : '';
     const warnNote = failures.length ? ` (Ollama warning: ${formatUserError(failures[0])})` : '';
+    if (res.fallback_from && res.model && S.settings && S.settings.ai) {
+      S.settings.ai.model = res.model;
+      saveSettingsSoon();
+    }
     if (!quietBusy) {
       setStatus(
         applied > 0
-          ? `AI fixed ${applied} word${applied === 1 ? '' : 's'}${sampleChanges ? ` (${sampleChanges}${applied > 4 ? '…' : ''})` : ''}${modelTag} · Ctrl+Z to undo.${warnNote}`
-          : `Transcript already looks clean${modelTag}.${warnNote}`,
+          ? `AI fixed ${applied} word${applied === 1 ? '' : 's'}${sampleChanges ? ` (${sampleChanges}${applied > 4 ? '…' : ''})` : ''}${modelTag} · Ctrl+Z to undo.${fbNote}${warnNote}`
+          : `Transcript already looks clean${modelTag}.${fbNote}${warnNote}`,
         applied > 0 ? 'ok' : 'info'
       );
     }
     return res;
   } catch (err) {
-    if (!quietBusy) setStatus('AI text fix failed: ' + formatUserError(err), 'error');
+    if (!quietBusy) {
+      setStatus('AI text fix failed: ' + formatUserError(err), 'error');
+      return null;
+    }
     throw err;
   } finally {
     if (!quietBusy) setBusy(null);
@@ -2398,12 +2432,20 @@ async function runAiAutoHighlight({ quietBusy = false } = {}) {
 
     const count = indices.size;
     const modelTag = res && res.model ? ` via ${res.model}` : '';
+    const fbNote = (res && res.fallback_from) ? ` (Ollama Cloud needed credits — used free local ${res.model})` : '';
+    if (res && res.fallback_from && res.model && S.settings && S.settings.ai) {
+      S.settings.ai.model = res.model;
+      saveSettingsSoon();
+    }
     if (!quietBusy) {
-      setStatus(`AI highlighted ${count} key word${count === 1 ? '' : 's'} (${ai.intensity || 'balanced'})${modelTag} · Ctrl+Z to undo.`, 'ok');
+      setStatus(`AI highlighted ${count} key word${count === 1 ? '' : 's'} (${ai.intensity || 'balanced'})${modelTag} · Ctrl+Z to undo.${fbNote}`, 'ok');
     }
     return res;
   } catch (err) {
-    if (!quietBusy) setStatus('AI auto-highlight failed: ' + formatUserError(err), 'error');
+    if (!quietBusy) {
+      setStatus('AI auto-highlight failed: ' + formatUserError(err), 'error');
+      return null;
+    }
     throw err;
   } finally {
     if (!quietBusy) setBusy(null);
@@ -2432,7 +2474,9 @@ async function runAiFixAndHighlight() {
     const fixed = Number(fixRes && fixRes.applied) || 0;
     const highlighted = Array.isArray(hlRes && hlRes.indices) ? hlRes.indices.length : 0;
     const modelTag = (hlRes && hlRes.model) || (fixRes && fixRes.model) || ai.model || 'Ollama';
-    setStatus(`AI fixed ${fixed} word${fixed === 1 ? '' : 's'} & highlighted ${highlighted} key word${highlighted === 1 ? '' : 's'} via ${modelTag} · Ctrl+Z to undo.`, 'ok');
+    const fbFrom = (hlRes && hlRes.fallback_from) || (fixRes && fixRes.fallback_from);
+    const fbNote = fbFrom ? ` (Ollama Cloud needed credits — used free local ${modelTag})` : '';
+    setStatus(`AI fixed ${fixed} word${fixed === 1 ? '' : 's'} & highlighted ${highlighted} key word${highlighted === 1 ? '' : 's'} via ${modelTag} · Ctrl+Z to undo.${fbNote}`, 'ok');
   } catch (err) {
     setStatus('AI polish failed: ' + formatUserError(err), 'error');
   } finally {
@@ -3198,6 +3242,9 @@ function syncColorControls(path, norm, excludeEl) {
   $$(`[data-picker-box="${path}"] [data-picker-channel]`).forEach((channel, index) => {
     channel.value = parseInt(norm.slice(1 + index * 2, 3 + index * 2), 16);
   });
+  if (pickerPath === path && typeof syncColorPickerValue === 'function') {
+    syncColorPickerValue(norm);
+  }
 }
 
 function applyControlColor(path, value, excludeEl) {
@@ -3206,6 +3253,7 @@ function applyControlColor(path, value, excludeEl) {
   syncColorControls(path, norm, excludeEl);
   if (getPath(S.settings, path) === norm) return;
   setPath(S.settings, path, norm);
+  if (typeof recordRecentColor === 'function') recordRecentColor(norm);
   onSetting(path);
 }
 

@@ -147,6 +147,17 @@ class CaptionProjectStore:
                     terms_text TEXT NOT NULL DEFAULT '',
                     updated_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS saved_color_swatches (
+                    id TEXT PRIMARY KEY,
+                    hex TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    group_name TEXT NOT NULL DEFAULT 'Saved',
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_color_swatches_group
+                    ON saved_color_swatches(group_name, sort_order);
                 """
             )
         except Exception:
@@ -592,3 +603,121 @@ class CaptionProjectStore:
                 (key, cleaned, now),
             )
         return {"scope": key, "terms": cleaned, "updated_at": now}
+
+    # ── Extension-Wide Persistent Color Swatches (Color Storer) ───────
+
+    @staticmethod
+    def _normalize_hex_color(raw: str) -> str:
+        s = str(raw or "").strip().lower()
+        if s.startswith("#"):
+            s = s[1:]
+        if len(s) == 3 and all(c in "0123456789abcdef" for c in s):
+            s = "".join(c * 2 for c in s)
+        if len(s) == 8 and all(c in "0123456789abcdef" for c in s):
+            s = s[:6]
+        if len(s) != 6 or not all(c in "0123456789abcdef" for c in s):
+            raise ValueError(f"Invalid hex color: {raw!r}")
+        return f"#{s}"
+
+    def list_color_swatches(self) -> dict[str, Any]:
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """
+                SELECT id, hex, name, group_name, sort_order, created_at
+                FROM saved_color_swatches
+                ORDER BY sort_order ASC, created_at DESC
+                """
+            ).fetchall()
+        swatches = [
+            {
+                "id": r["id"],
+                "hex": r["hex"],
+                "name": r["name"],
+                "group": r["group_name"],
+                "sort_order": r["sort_order"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+        groups: list[str] = []
+        for sw in swatches:
+            g = sw["group"] or "Saved"
+            if g not in groups:
+                groups.append(g)
+        if "Saved" not in groups:
+            groups.insert(0, "Saved")
+        return {"swatches": swatches, "groups": groups}
+
+    def save_color_swatch(
+        self,
+        *,
+        hex_color: str,
+        name: str = "",
+        group_name: str = "Saved",
+        swatch_id: str = "",
+    ) -> dict[str, Any]:
+        import uuid as _uuid
+
+        norm_hex = self._normalize_hex_color(hex_color)
+        clean_name = str(name or "").strip()[:60]
+        clean_group = str(group_name or "Saved").strip()[:48] or "Saved"
+        now = time.time()
+
+        with closing(self._connect()) as db, db:
+            # Avoid exact duplicates within the same group; update name/timestamp if identical hex exists
+            existing = None
+            if swatch_id:
+                existing = db.execute(
+                    "SELECT id, sort_order FROM saved_color_swatches WHERE id = ?",
+                    (swatch_id.strip(),),
+                ).fetchone()
+            if not existing:
+                existing = db.execute(
+                    "SELECT id, sort_order FROM saved_color_swatches WHERE lower(hex) = ? AND lower(group_name) = ?",
+                    (norm_hex.lower(), clean_group.lower()),
+                ).fetchone()
+
+            if existing:
+                sid = existing["id"]
+                sort_order = existing["sort_order"]
+                db.execute(
+                    """
+                    UPDATE saved_color_swatches
+                    SET hex = ?, name = CASE WHEN ? != '' THEN ? ELSE name END,
+                        group_name = ?, created_at = ?
+                    WHERE id = ?
+                    """,
+                    (norm_hex, clean_name, clean_name, clean_group, now, sid),
+                )
+            else:
+                sid = (swatch_id or f"sw_{_uuid.uuid4().hex[:12]}").strip()
+                max_row = db.execute("SELECT COALESCE(MAX(sort_order), -1) AS m FROM saved_color_swatches").fetchone()
+                sort_order = int(max_row["m"]) + 1 if max_row else 0
+                db.execute(
+                    """
+                    INSERT INTO saved_color_swatches (id, hex, name, group_name, sort_order, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (sid, norm_hex, clean_name, clean_group, sort_order, now),
+                )
+            row = db.execute(
+                "SELECT id, hex, name, group_name, sort_order, created_at FROM saved_color_swatches WHERE id = ?",
+                (sid,),
+            ).fetchone()
+
+        swatch = {
+            "id": row["id"],
+            "hex": row["hex"],
+            "name": row["name"],
+            "group": row["group_name"],
+            "sort_order": row["sort_order"],
+            "created_at": row["created_at"],
+        }
+        return {"swatch": swatch, **self.list_color_swatches()}
+
+    def delete_color_swatch(self, swatch_id: str) -> dict[str, Any]:
+        sid = str(swatch_id or "").strip()
+        with closing(self._connect()) as db, db:
+            cur = db.execute("DELETE FROM saved_color_swatches WHERE id = ?", (sid,))
+            deleted = cur.rowcount > 0
+        return {"deleted": sid if deleted else None, **self.list_color_swatches()}

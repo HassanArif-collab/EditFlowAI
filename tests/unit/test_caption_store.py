@@ -141,3 +141,78 @@ def test_sequence_state_api_routes_and_glossary(tmp_path, monkeypatch):
         )
         assert g.status_code == 200
         assert "Jamia Masjid" in store.get_glossary("global")["terms"]
+
+
+def test_color_swatches_store_and_api_routes(tmp_path, monkeypatch):
+    store = CaptionProjectStore(tmp_path / "caption_projects.sqlite3")
+    monkeypatch.setattr(captions, "_caption_store", lambda: store)
+    app = FastAPI()
+    app.include_router(captions.colors_router)
+
+    with TestClient(app) as client:
+        r0 = client.get("/colors/swatches")
+        assert r0.status_code == 200
+        assert r0.json()["swatches"] == []
+
+        r1 = client.post("/colors/swatches", json={"hex": "#E5B94B", "name": "Jamia Gold", "group": "Jamia Masjid"})
+        assert r1.status_code == 200
+        sw = r1.json()["swatch"]
+        assert sw["hex"] == "#e5b94b"
+        assert sw["name"] == "Jamia Gold"
+        assert sw["group"] == "Jamia Masjid"
+        assert "Jamia Masjid" in r1.json()["groups"]
+
+        # Duplicate hex in same group updates in place rather than duplicating
+        r2 = client.post("/colors/swatches", json={"hex": "e5b94b", "name": "Masjid Gold", "group": "Jamia Masjid"})
+        assert r2.status_code == 200
+        assert len(r2.json()["swatches"]) == 1
+        assert r2.json()["swatch"]["name"] == "Masjid Gold"
+
+        # Invalid hex returns 400
+        r_bad = client.post("/colors/swatches", json={"hex": "not-hex"})
+        assert r_bad.status_code == 400
+
+        # Delete removes cleanly
+        r_del = client.delete(f"/colors/swatches/{sw['id']}")
+        assert r_del.status_code == 200
+        assert r_del.json()["deleted"] == sw["id"]
+        assert r_del.json()["swatches"] == []
+
+
+def test_ollama_402_auto_falls_back_to_local_model():
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    from backend.services.provider_service import ProviderService
+
+    svc = ProviderService()
+    svc._model_cache["ollama-local"] = [
+        {"id": "bonsai-2:9b", "size_bytes": 3_180_000_000},
+        {"id": "moondream:latest", "size_bytes": 1_700_000_000},
+    ]
+
+    resp_402 = MagicMock(status_code=402)
+    resp_ok = MagicMock(status_code=200)
+    resp_ok.raise_for_status = MagicMock()
+    resp_ok.json = MagicMock(return_value={"message": {"content": '{"highlights":[{"i":0,"score":3}]}'}})
+
+    fake_client = MagicMock()
+    fake_client.post = AsyncMock(side_effect=[resp_402, resp_ok])
+
+    result = asyncio.run(
+        svc._ollama_chat(
+            fake_client,
+            "ollama-local",
+            "glm-5.3-flash:cloud",
+            [{"role": "user", "content": "hi"}],
+            temperature=0.1,
+            timeout=10,
+            max_tokens=512,
+        )
+    )
+    assert result["model"] == "bonsai-2:9b"
+    assert result["is_cloud"] is False
+    assert result["fallback_from"] == "glm-5.3-flash:cloud"
+    assert "402" in (result.get("fallback_reason") or "")
+    assert fake_client.post.call_count == 2
+    assert fake_client.post.call_args_list[1].kwargs["json"]["model"] == "bonsai-2:9b"
+    assert fake_client.post.call_args_list[1].kwargs["json"]["options"]["num_predict"] == 512

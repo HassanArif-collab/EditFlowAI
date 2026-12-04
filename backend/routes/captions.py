@@ -47,6 +47,7 @@ from .whisper_admin import is_model_installed
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/captions", tags=["captions"])
+colors_router = APIRouter(prefix="/colors", tags=["colors"])
 
 
 class CuesReq(BaseModel):
@@ -775,6 +776,53 @@ def save_caption_ai_glossary(req: GlossaryReq):
         raise HTTPException(status_code=503, detail="Could not save vocabulary glossary.") from exc
 
 
+# ── Extension-Wide Color Storer (/api/colors/swatches) ───────────────
+
+
+class ColorSwatchReq(BaseModel):
+    hex: str
+    name: str = ""
+    group: str = "Saved"
+    id: str = ""
+
+
+@colors_router.get("/swatches")
+def list_color_swatches():
+    """Return all persistently stored extension-wide color swatches and groups."""
+    try:
+        return _caption_store().list_color_swatches()
+    except (sqlite3.Error, OSError) as exc:
+        logger.exception("Failed loading saved color swatches")
+        raise HTTPException(status_code=503, detail="Could not load saved color swatches.") from exc
+
+
+@colors_router.post("/swatches")
+def save_color_swatch(req: ColorSwatchReq):
+    """Store a color swatch (optionally named and grouped by client/brand)."""
+    try:
+        return _caption_store().save_color_swatch(
+            hex_color=req.hex,
+            name=req.name,
+            group_name=req.group,
+            swatch_id=req.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (sqlite3.Error, OSError) as exc:
+        logger.exception("Failed saving color swatch")
+        raise HTTPException(status_code=503, detail="Could not save color swatch.") from exc
+
+
+@colors_router.delete("/swatches/{swatch_id}")
+def delete_color_swatch(swatch_id: str):
+    """Delete a saved color swatch by ID."""
+    try:
+        return _caption_store().delete_color_swatch(swatch_id)
+    except (sqlite3.Error, OSError) as exc:
+        logger.exception("Failed deleting color swatch")
+        raise HTTPException(status_code=503, detail="Could not delete color swatch.") from exc
+
+
 @router.post("/correct")
 async def correct_transcript(req: CorrectReq):
     """AI + glossary proofreading pass over a transcript: fixes capitalization,
@@ -824,6 +872,8 @@ async def correct_transcript(req: CorrectReq):
     failures: list[str] = []
     used_model = target_model
     is_cloud = is_ollama_cloud_model(target_model)
+    fallback_from: Optional[str] = None
+    fallback_reason: Optional[str] = None
 
     if req.use_llm:
         _guard_vram_for_caption_ai(target_model)
@@ -858,6 +908,9 @@ async def correct_transcript(req: CorrectReq):
             if resp.get("model"):
                 used_model = resp["model"]
                 is_cloud = bool(resp.get("is_cloud", is_ollama_cloud_model(used_model)))
+            if resp.get("fallback_from"):
+                fallback_from = resp["fallback_from"]
+                fallback_reason = resp.get("fallback_reason")
             for c in parse_corrections(resp.get("response", ""), len(window_words)):
                 if act_start <= c["i"] < act_end:
                     all_corrections.append({"i": win_start + c["i"], "to": c["to"]})
@@ -902,6 +955,8 @@ async def correct_transcript(req: CorrectReq):
         "failures": failures,
         "model": used_model or None,
         "is_cloud": is_cloud,
+        "fallback_from": fallback_from,
+        "fallback_reason": fallback_reason,
         "elapsed_ms": round((_time.perf_counter() - t0) * 1000),
     }
 
@@ -948,6 +1003,8 @@ async def auto_highlight_transcript(req: AutoHighlightReq):
     failures: list[str] = []
     used_model = target_model
     is_cloud = is_ollama_cloud_model(target_model)
+    hl_fallback_from: Optional[str] = None
+    hl_fallback_reason: Optional[str] = None
 
     for offset, chunk in chunk_words(words, size=160):
         prompt = build_highlight_prompt(
@@ -977,6 +1034,9 @@ async def auto_highlight_transcript(req: AutoHighlightReq):
         if resp.get("model"):
             used_model = resp["model"]
             is_cloud = bool(resp.get("is_cloud", is_ollama_cloud_model(used_model)))
+        if resp.get("fallback_from"):
+            hl_fallback_from = resp["fallback_from"]
+            hl_fallback_reason = resp.get("fallback_reason")
         for p in parse_highlights(resp.get("response", ""), len(chunk)):
             all_picks.append({"i": p["i"] + offset, "score": p["score"]})
 
@@ -997,6 +1057,8 @@ async def auto_highlight_transcript(req: AutoHighlightReq):
         "failures": failures,
         "model": used_model or None,
         "is_cloud": is_cloud,
+        "fallback_from": hl_fallback_from,
+        "fallback_reason": hl_fallback_reason,
         "elapsed_ms": round((_time.perf_counter() - t0) * 1000),
     }
 

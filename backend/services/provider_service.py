@@ -36,49 +36,49 @@ RECOMMENDED_OLLAMA_CLOUD_MODELS: List[Dict[str, Any]] = [
     {
         "id": "deepseek-v4.1-flash:cloud",
         "name": "deepseek-v4.1-flash:cloud",
-        "label": "DeepSeek V4.1 Flash (Cloud · Fast & Accurate)",
+        "label": "DeepSeek V4.1 Flash (Cloud · Ollama credits)",
         "is_cloud": True,
         "recommended": True,
     },
     {
         "id": "glm-5.3-flash:cloud",
         "name": "glm-5.3-flash:cloud",
-        "label": "GLM 5.3 Flash (Cloud · Multilingual)",
+        "label": "GLM 5.3 Flash (Cloud · Ollama credits)",
         "is_cloud": True,
         "recommended": True,
     },
     {
         "id": "minimax-m3.1-flash:cloud",
         "name": "minimax-m3.1-flash:cloud",
-        "label": "MiniMax M3.1 Flash (Cloud · Fast)",
+        "label": "MiniMax M3.1 Flash (Cloud · Ollama credits)",
         "is_cloud": True,
         "recommended": False,
     },
     {
         "id": "mimo-v2.6-flash:cloud",
         "name": "mimo-v2.6-flash:cloud",
-        "label": "MiMo V2.6 Flash (Cloud · Fast)",
+        "label": "MiMo V2.6 Flash (Cloud · Ollama credits)",
         "is_cloud": True,
         "recommended": False,
     },
     {
         "id": "gemma4:31b:cloud",
         "name": "gemma4:31b:cloud",
-        "label": "Gemma 4 31B (Cloud · Strong Language)",
+        "label": "Gemma 4 31B (Cloud · Ollama credits)",
         "is_cloud": True,
         "recommended": False,
     },
     {
         "id": "gpt-oss:20b-cloud",
         "name": "gpt-oss:20b-cloud",
-        "label": "GPT-OSS 20B (Cloud · Structured JSON)",
+        "label": "GPT-OSS 20B (Cloud · Ollama credits)",
         "is_cloud": True,
         "recommended": False,
     },
     {
         "id": "gpt-oss:120b-cloud",
         "name": "gpt-oss:120b-cloud",
-        "label": "GPT-OSS 120B (Cloud · Flagship)",
+        "label": "GPT-OSS 120B (Cloud · Ollama credits)",
         "is_cloud": True,
         "recommended": False,
     },
@@ -982,13 +982,18 @@ class ProviderService:
         """
         models_tried: List[str] = []
         last_error: Optional[Exception] = None
+        fallback_from: Optional[str] = None
+        fallback_reason: Optional[str] = None
 
         explicit_cloud = is_ollama_cloud_model(model)
         candidates = [model]
         if not explicit_cloud:
             candidates += self._local_ollama_fallbacks(provider_id, exclude=model)
 
-        for m in candidates:
+        idx = 0
+        while idx < len(candidates):
+            m = candidates[idx]
+            idx += 1
             if m in models_tried:
                 continue
             models_tried.append(m)
@@ -1031,6 +1036,33 @@ class ProviderService:
                     raise RuntimeError(
                         f"Ollama Cloud authentication required for '{m}'. Run 'ollama signin' in a terminal (or sign in via the Ollama app) and try again."
                     )
+                if resp.status_code == 402:
+                    local_fbs = await self._discover_local_text_fallbacks(client, provider_id, exclude=m)
+                    local_fbs = [f for f in local_fbs if f not in models_tried and f not in candidates]
+                    if local_fbs:
+                        logger.warning(
+                            "Ollama Cloud returned 402 Payment Required for '%s'; auto-falling back to local model '%s'.",
+                            m, local_fbs[0],
+                        )
+                        fallback_from = m
+                        fallback_reason = "Ollama Cloud requires paid credits (HTTP 402)"
+                        candidates.extend(local_fbs)
+                        continue
+                    raise RuntimeError(
+                        f"Ollama Cloud requires paid usage credits for '{m}' (HTTP 402). "
+                        "Select a free Local model in Options (e.g. bonsai-2:9b) or add credits at ollama.com/plans."
+                    )
+                if resp.status_code == 410:
+                    local_fbs = await self._discover_local_text_fallbacks(client, provider_id, exclude=m)
+                    local_fbs = [f for f in local_fbs if f not in models_tried and f not in candidates]
+                    if local_fbs:
+                        fallback_from = m
+                        fallback_reason = f"Cloud model '{m}' was retired (HTTP 410)"
+                        candidates.extend(local_fbs)
+                        continue
+                    raise RuntimeError(
+                        f"Ollama Cloud model '{m}' has been retired (HTTP 410). Pick another model in Options."
+                    )
                 if resp.status_code == 404:
                     logger.warning(
                         f"Ollama returned 404 for model '{m}'."
@@ -1047,7 +1079,7 @@ class ProviderService:
                 data = resp.json()
                 content = data.get("message", {}).get("content", "")
                 if content:
-                    if m != model and provider_id == self._active_chat_provider and not cloud:
+                    if m != model and provider_id == self._active_chat_provider and not cloud and not fallback_from:
                         logger.info(
                             f"Auto-switched active chat model: '{model}' -> '{m}' (original not installed)"
                         )
@@ -1056,7 +1088,7 @@ class ProviderService:
                             self._save_config()
                         except Exception:
                             pass
-                    return {
+                    out_dict: Dict[str, Any] = {
                         "response": content,
                         "source": "ollama-cloud" if cloud else "ollama",
                         "provider_id": provider_id,
@@ -1064,6 +1096,10 @@ class ProviderService:
                         "is_cloud": cloud,
                         "error": None,
                     }
+                    if fallback_from:
+                        out_dict["fallback_from"] = fallback_from
+                        out_dict["fallback_reason"] = fallback_reason
+                    return out_dict
             except httpx.HTTPStatusError as e:
                 last_error = e
                 if e.response.status_code != 404:
@@ -1159,13 +1195,25 @@ class ProviderService:
             if self._cloud_catalog_cache:
                 recommended_cloud = list(self._cloud_catalog_cache)
 
-        # Resolve preferred default caption AI model
+        # Resolve preferred default caption AI model (prefer free local text models
+        # first when installed, then installed cloud models, then cloud catalog).
         installed_ids = {m["id"] for m in installed_raw}
         recommended_default = RECOMMENDED_OLLAMA_CLOUD_MODELS[0]["id"]
-        if installed_cloud:
-            default_model = installed_cloud[0]["id"]
-        elif installed_local_text:
+        if installed_local_text:
+            # Prefer newer high-capability local models like bonsai-2 / gemma4 / qwen3.5 first
+            def _local_rank(item: Dict[str, Any]) -> tuple:
+                low = item["id"].lower()
+                if "bonsai-2" in low:
+                    return (0, low)
+                if "qwen3.8" in low or "qwen4" in low or "gemma4" in low or "nemotron-3.5" in low:
+                    return (1, low)
+                if "qwen3.5" in low or "qwen3" in low:
+                    return (2, low)
+                return (3, low)
+            installed_local_text.sort(key=_local_rank)
             default_model = installed_local_text[0]["id"]
+        elif installed_cloud:
+            default_model = installed_cloud[0]["id"]
         elif (
             self._active_chat_model
             and not is_vision_only_model(self._active_chat_model)
@@ -1175,14 +1223,14 @@ class ProviderService:
         else:
             default_model = recommended_default
 
-        # Build unified selectable list (installed cloud -> installed local text -> cloud catalog)
+        # Build unified selectable list (installed local free -> installed cloud -> cloud catalog)
         selectable: List[Dict[str, Any]] = []
         seen_sel = set()
-        for m in installed_cloud + installed_local_text:
+        for m in installed_local_text + installed_cloud:
             if m["id"] not in seen_sel:
                 selectable.append({
                     "id": m["id"],
-                    "label": f"{m['id']} ({'Cloud · ready' if m['is_cloud'] else 'Local · installed'})",
+                    "label": f"{m['id']} ({'Cloud · Ollama credits' if m['is_cloud'] else 'Local · Free · ready'})",
                     "is_cloud": m["is_cloud"],
                     "installed": True,
                 })
@@ -1191,7 +1239,7 @@ class ProviderService:
             if m["id"] not in seen_sel:
                 selectable.append({
                     "id": m["id"],
-                    "label": m.get("label") or f"{m['id']} (Cloud)",
+                    "label": m.get("label") or f"{m['id']} (Cloud · Ollama credits)",
                     "is_cloud": True,
                     "installed": m["id"] in installed_ids,
                     "recommended": bool(m.get("recommended")),
@@ -1211,23 +1259,41 @@ class ProviderService:
         }
 
     def _local_ollama_fallbacks(self, provider_id: str, exclude: str = "") -> List[str]:
-        """Return Ollama model IDs that are locally installed (not :cloud).
-
-        Cloud-suffixed models require an Ollama account; if the user is offline
-        or hasn't authenticated, they 404. Local models are the safest fallback.
-        """
+        """Return Ollama text model IDs that are locally installed (not :cloud, not vision-only)."""
         cache = self._model_cache.get(provider_id, [])
         names: List[str] = []
         for entry in cache:
             mid = entry.get("id") if isinstance(entry, dict) else None
             if not mid or mid == exclude:
                 continue
-            if ":cloud" in mid:
+            if is_ollama_cloud_model(mid) or is_vision_only_model(mid):
                 continue
-            # Heuristic: real local models have non-zero size_bytes.
             size = entry.get("size_bytes", 0) if isinstance(entry, dict) else 0
             if size and size > 0:
                 names.append(mid)
+        return names
+
+    async def _discover_local_text_fallbacks(
+        self, client: httpx.AsyncClient, provider_id: str, exclude: str = ""
+    ) -> List[str]:
+        """Discover installed local text models (cache first, then fast /api/tags query)."""
+        cached = self._local_ollama_fallbacks(provider_id, exclude=exclude)
+        if cached:
+            return cached
+        names: List[str] = []
+        try:
+            resp = await client.get("/api/tags", timeout=httpx.Timeout(2.5, connect=2.0))
+            if resp.status_code == 200:
+                for item in resp.json().get("models", []):
+                    mid = str(item.get("name") or item.get("model") or "").strip()
+                    if not mid or mid == exclude:
+                        continue
+                    if is_ollama_cloud_model(mid) or is_vision_only_model(mid):
+                        continue
+                    names.append(mid)
+        except Exception:  # noqa: BLE001
+            pass
+        names.sort(key=lambda n: (0 if "bonsai-2" in n.lower() else 1 if "qwen3" in n.lower() or "gemma4" in n.lower() else 2, n.lower()))
         return names
 
     async def _openai_chat(
