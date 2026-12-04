@@ -30,6 +30,74 @@ from ..models.schemas import ProviderStatus, ProviderType
 
 logger = logging.getLogger(__name__)
 
+# Latest fast frontier text models verified live on https://ollama.com/api/tags.
+# Cloud-tagged models run on Ollama's hosted infrastructure (0 local GPU VRAM).
+RECOMMENDED_OLLAMA_CLOUD_MODELS: List[Dict[str, Any]] = [
+    {
+        "id": "deepseek-v4.1-flash:cloud",
+        "name": "deepseek-v4.1-flash:cloud",
+        "label": "DeepSeek V4.1 Flash (Cloud · Fast & Accurate)",
+        "is_cloud": True,
+        "recommended": True,
+    },
+    {
+        "id": "glm-5.3-flash:cloud",
+        "name": "glm-5.3-flash:cloud",
+        "label": "GLM 5.3 Flash (Cloud · Multilingual)",
+        "is_cloud": True,
+        "recommended": True,
+    },
+    {
+        "id": "minimax-m3.1-flash:cloud",
+        "name": "minimax-m3.1-flash:cloud",
+        "label": "MiniMax M3.1 Flash (Cloud · Fast)",
+        "is_cloud": True,
+        "recommended": False,
+    },
+    {
+        "id": "mimo-v2.6-flash:cloud",
+        "name": "mimo-v2.6-flash:cloud",
+        "label": "MiMo V2.6 Flash (Cloud · Fast)",
+        "is_cloud": True,
+        "recommended": False,
+    },
+    {
+        "id": "gemma4:31b:cloud",
+        "name": "gemma4:31b:cloud",
+        "label": "Gemma 4 31B (Cloud · Strong Language)",
+        "is_cloud": True,
+        "recommended": False,
+    },
+    {
+        "id": "gpt-oss:20b-cloud",
+        "name": "gpt-oss:20b-cloud",
+        "label": "GPT-OSS 20B (Cloud · Structured JSON)",
+        "is_cloud": True,
+        "recommended": False,
+    },
+    {
+        "id": "gpt-oss:120b-cloud",
+        "name": "gpt-oss:120b-cloud",
+        "label": "GPT-OSS 120B (Cloud · Flagship)",
+        "is_cloud": True,
+        "recommended": False,
+    },
+]
+
+_VISION_ONLY_PATTERNS = ("moondream", "llava", "bakllava", "glm-ocr", "ocr")
+
+
+def is_ollama_cloud_model(model_name: Optional[str]) -> bool:
+    """Return True if an Ollama model name targets Ollama Cloud inference."""
+    name = (model_name or "").strip().lower()
+    return name.endswith(":cloud") or name.endswith("-cloud") or ":cloud" in name
+
+
+def is_vision_only_model(model_name: Optional[str]) -> bool:
+    """Return True for pure vision/OCR models unsuitable for text proofreading."""
+    name = (model_name or "").strip().lower()
+    return any(tok in name for tok in _VISION_ONLY_PATTERNS)
+
 
 # ── API key obfuscation ──
 # This is NOT crypto-strong — it stops casual reading of provider_config.json,
@@ -120,6 +188,8 @@ class ProviderService:
         self._http_clients: Dict[str, httpx.AsyncClient] = {}
         self._config_path: Path = self.settings.DATA_DIR / "provider_config.json"
         self._cache_ttl: float = 300.0  # 5 minute cache TTL (like Roo-Code's NodeCache)
+        self._cloud_catalog_cache: List[Dict[str, Any]] = []
+        self._cloud_catalog_ts: float = 0.0
         self._lock = asyncio.Lock()
         self._initialized = False
 
@@ -799,6 +869,9 @@ class ProviderService:
         system: Optional[str] = None,
         temperature: float = 0.7,
         max_tokens: int = 4096,
+        response_format: Optional[Any] = None,
+        keep_alive: Optional[str] = None,
+        think: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Send a chat completion request to the active provider.
 
@@ -840,7 +913,8 @@ class ProviderService:
                     continue
 
                 result = await self._chat_with_provider(
-                    try_pid, provider, messages, try_model, system, temperature, max_tokens
+                    try_pid, provider, messages, try_model, system, temperature, max_tokens,
+                    response_format=response_format, keep_alive=keep_alive, think=think,
                 )
                 if result:
                     return result
@@ -867,6 +941,9 @@ class ProviderService:
         system: Optional[str],
         temperature: float,
         max_tokens: int,
+        response_format: Optional[Any] = None,
+        keep_alive: Optional[str] = None,
+        think: Optional[bool] = None,
     ) -> Optional[Dict[str, Any]]:
         """Execute a chat request against a specific provider."""
         provider_type = provider.get("type", ProviderType.OPENAI_COMPATIBLE.value)
@@ -879,57 +956,82 @@ class ProviderService:
             chat_messages = [{"role": "system", "content": system}] + chat_messages
 
         if provider_type == ProviderType.OLLAMA.value:
-            return await self._ollama_chat(client, provider_id, model, chat_messages, temperature, timeout)
+            return await self._ollama_chat(
+                client, provider_id, model, chat_messages, temperature, timeout,
+                response_format=response_format, keep_alive=keep_alive, think=think,
+            )
         else:
-            return await self._openai_chat(client, provider_id, model, chat_messages, temperature, max_tokens, timeout)
+            return await self._openai_chat(
+                client, provider_id, model, chat_messages, temperature, max_tokens, timeout,
+                response_format=response_format,
+            )
 
     async def _ollama_chat(
         self, client: httpx.AsyncClient, provider_id: str, model: str,
-        messages: List[Dict], temperature: float, timeout: int
+        messages: List[Dict], temperature: float, timeout: int,
+        response_format: Optional[Any] = None,
+        keep_alive: Optional[str] = None,
+        think: Optional[bool] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Chat via Ollama's /api/chat endpoint.
+        """Chat via Ollama's /api/chat endpoint (supports both local and :cloud models).
 
-        If the requested model returns 404 (not installed), auto-fall back to
-        the first locally-installed model from this provider's cache. The
-        active model is updated in memory so subsequent calls skip the retry.
+        If an explicitly requested :cloud model fails with 401/403, surfaces a clear
+        sign-in message instead of silently falling back to a vision model.
         """
         models_tried: List[str] = []
         last_error: Optional[Exception] = None
 
-        # Candidate models: requested first, then any local fallbacks.
-        candidates = [model] + self._local_ollama_fallbacks(provider_id, exclude=model)
+        explicit_cloud = is_ollama_cloud_model(model)
+        candidates = [model]
+        if not explicit_cloud:
+            candidates += self._local_ollama_fallbacks(provider_id, exclude=model)
 
         for m in candidates:
             if m in models_tried:
                 continue
             models_tried.append(m)
-            payload = {
+            cloud = is_ollama_cloud_model(m)
+            payload: Dict[str, Any] = {
                 "model": m,
                 "messages": messages,
                 "stream": False,
-                # keep_alive: 30m keeps the model resident in Ollama after the
-                # response so subsequent calls skip the cold-load. Default is
-                # 5m which is fine for chat but means every >5min gap pays the
-                # full load cost again — for a 4B model on CPU that's 20-40s.
-                "keep_alive": "30m",
                 "options": {"temperature": temperature},
             }
+            if not cloud:
+                payload["keep_alive"] = keep_alive or "30m"
+            if response_format is not None:
+                payload["format"] = response_format
+            if think is not None:
+                payload["think"] = bool(think)
+
             try:
+                req_timeout = 90.0 if cloud else 180.0
                 resp = await client.post(
                     "/api/chat",
                     json=payload,
-                    # 180s is long enough for a cold-load + first-token on a 4B
-                    # model on CPU. The provider's configured `timeout` (default 10)
-                    # was multiplied to 30s — far too short — and produced opaque
-                    # "Server disconnected" errors when httpx canceled the call
-                    # mid-load.
-                    timeout=httpx.Timeout(180.0, connect=5.0),
+                    timeout=httpx.Timeout(req_timeout, connect=5.0),
                 )
-                if resp.status_code == 404:
-                    # Model not installed — log once and try the next candidate.
-                    logger.warning(
-                        f"Ollama returned 404 for model '{m}'. Trying next local model."
+                # Compatibility retry if an Ollama build or model rejects "think"
+                if resp.status_code == 400 and "think" in payload:
+                    retry_payload = dict(payload)
+                    retry_payload.pop("think", None)
+                    resp = await client.post(
+                        "/api/chat",
+                        json=retry_payload,
+                        timeout=httpx.Timeout(req_timeout, connect=5.0),
                     )
+                if resp.status_code in (401, 403):
+                    raise RuntimeError(
+                        f"Ollama Cloud authentication required for '{m}'. Run 'ollama signin' in a terminal (or sign in via the Ollama app) and try again."
+                    )
+                if resp.status_code == 404:
+                    logger.warning(
+                        f"Ollama returned 404 for model '{m}'."
+                    )
+                    if cloud:
+                        raise RuntimeError(
+                            f"Cloud model '{m}' is not pulled in Ollama yet. Run 'ollama pull {m}' (instant lightweight manifest, 0 GB VRAM) or pick another model."
+                        )
                     last_error = httpx.HTTPStatusError(
                         f"model '{m}' not installed", request=resp.request, response=resp
                     )
@@ -938,9 +1040,7 @@ class ProviderService:
                 data = resp.json()
                 content = data.get("message", {}).get("content", "")
                 if content:
-                    # If we recovered with a fallback model, update the active
-                    # chat model so the rest of the session uses it directly.
-                    if m != model and provider_id == self._active_chat_provider:
+                    if m != model and provider_id == self._active_chat_provider and not cloud:
                         logger.info(
                             f"Auto-switched active chat model: '{model}' -> '{m}' (original not installed)"
                         )
@@ -951,14 +1051,15 @@ class ProviderService:
                             pass
                     return {
                         "response": content,
-                        "source": "ollama",
+                        "source": "ollama-cloud" if cloud else "ollama",
                         "provider_id": provider_id,
+                        "model": m,
+                        "is_cloud": cloud,
                         "error": None,
                     }
             except httpx.HTTPStatusError as e:
                 last_error = e
                 if e.response.status_code != 404:
-                    # Non-404 errors are not "missing model" — bubble up.
                     raise
             except Exception as e:
                 last_error = e
@@ -967,6 +1068,136 @@ class ProviderService:
         if last_error:
             raise last_error
         return None
+
+    async def get_caption_ai_status(self, *, fetch_cloud_catalog: bool = False) -> Dict[str, Any]:
+        """Inspect Ollama daemon reachability, installed cloud/local text models, and live recommendations."""
+        await self.initialize()
+        provider = self._providers.get("ollama-local")
+        base_url = (provider or {}).get("base_url", "http://localhost:11434")
+        reachable = False
+        error: Optional[str] = None
+        installed_raw: List[Dict[str, Any]] = []
+
+        if provider:
+            try:
+                client = self._get_http_client("ollama-local")
+                resp = await client.get("/api/tags", timeout=httpx.Timeout(2.5, connect=2.0))
+                if resp.status_code == 200:
+                    reachable = True
+                    data = resp.json()
+                    for m in data.get("models", []):
+                        name = str(m.get("name") or m.get("model") or "").strip()
+                        if not name:
+                            continue
+                        size_bytes = int(m.get("size") or 0)
+                        installed_raw.append({
+                            "id": name,
+                            "name": name,
+                            "size_bytes": size_bytes,
+                            "is_cloud": is_ollama_cloud_model(name),
+                            "is_vision_only": is_vision_only_model(name),
+                            "installed": True,
+                        })
+                else:
+                    error = f"Ollama returned HTTP {resp.status_code}"
+            except Exception as exc:  # noqa: BLE001
+                error = f"Ollama is not running ({exc.__class__.__name__})"
+        else:
+            error = "No Ollama provider configured"
+
+        installed_cloud = [m for m in installed_raw if m["is_cloud"] and not m["is_vision_only"]]
+        installed_local_text = [m for m in installed_raw if not m["is_cloud"] and not m["is_vision_only"]]
+        installed_vision_only = [m for m in installed_raw if m["is_vision_only"]]
+
+        # Refresh live Ollama Cloud catalog at most once every 30 minutes when requested
+        recommended_cloud = list(RECOMMENDED_OLLAMA_CLOUD_MODELS)
+        if fetch_cloud_catalog:
+            now = time.time()
+            if not self._cloud_catalog_cache or (now - self._cloud_catalog_ts) > 1800:
+                try:
+                    async with httpx.AsyncClient(timeout=httpx.Timeout(3.5, connect=2.0)) as pub:
+                        r = await pub.get("https://ollama.com/api/tags")
+                        if r.status_code == 200:
+                            live_names = [
+                                str(item.get("name") or "").strip()
+                                for item in (r.json().get("models") or [])
+                                if item.get("name")
+                            ]
+                            # Merge verified flash / general text models at the top
+                            seen = set()
+                            merged: List[Dict[str, Any]] = []
+                            for rec in RECOMMENDED_OLLAMA_CLOUD_MODELS:
+                                base_id = rec["id"].replace(":cloud", "").replace("-cloud", "")
+                                if any(n == base_id or n.startswith(base_id + ":") for n in live_names) or not live_names:
+                                    merged.append(dict(rec))
+                                    seen.add(rec["id"])
+                            for n in live_names:
+                                if is_vision_only_model(n):
+                                    continue
+                                tag = n if is_ollama_cloud_model(n) else f"{n}:cloud"
+                                if tag not in seen and len(merged) < 16:
+                                    merged.append({
+                                        "id": tag,
+                                        "name": tag,
+                                        "label": f"{n} (Cloud)",
+                                        "is_cloud": True,
+                                        "recommended": "flash" in n.lower(),
+                                    })
+                                    seen.add(tag)
+                            if merged:
+                                self._cloud_catalog_cache = merged
+                                self._cloud_catalog_ts = now
+                except Exception:  # noqa: BLE001
+                    pass
+            if self._cloud_catalog_cache:
+                recommended_cloud = list(self._cloud_catalog_cache)
+
+        # Resolve preferred default caption AI model
+        installed_ids = {m["id"] for m in installed_raw}
+        recommended_default = RECOMMENDED_OLLAMA_CLOUD_MODELS[0]["id"]
+        if installed_cloud:
+            default_model = installed_cloud[0]["id"]
+        elif installed_local_text:
+            default_model = installed_local_text[0]["id"]
+        elif self._active_chat_model and not is_vision_only_model(self._active_chat_model):
+            default_model = self._active_chat_model
+        else:
+            default_model = recommended_default
+
+        # Build unified selectable list (installed cloud -> installed local text -> cloud catalog)
+        selectable: List[Dict[str, Any]] = []
+        seen_sel = set()
+        for m in installed_cloud + installed_local_text:
+            if m["id"] not in seen_sel:
+                selectable.append({
+                    "id": m["id"],
+                    "label": f"{m['id']} ({'Cloud · ready' if m['is_cloud'] else 'Local · installed'})",
+                    "is_cloud": m["is_cloud"],
+                    "installed": True,
+                })
+                seen_sel.add(m["id"])
+        for m in recommended_cloud:
+            if m["id"] not in seen_sel:
+                selectable.append({
+                    "id": m["id"],
+                    "label": m.get("label") or f"{m['id']} (Cloud)",
+                    "is_cloud": True,
+                    "installed": m["id"] in installed_ids,
+                    "recommended": bool(m.get("recommended")),
+                })
+                seen_sel.add(m["id"])
+
+        return {
+            "reachable": reachable,
+            "base_url": base_url,
+            "error": error,
+            "default_model": default_model,
+            "recommended_cloud_model": recommended_default,
+            "installed_cloud_models": [m["id"] for m in installed_cloud],
+            "installed_local_text_models": [m["id"] for m in installed_local_text],
+            "installed_vision_only_models": [m["id"] for m in installed_vision_only],
+            "models": selectable,
+        }
 
     def _local_ollama_fallbacks(self, provider_id: str, exclude: str = "") -> List[str]:
         """Return Ollama model IDs that are locally installed (not :cloud).
@@ -990,15 +1221,18 @@ class ProviderService:
 
     async def _openai_chat(
         self, client: httpx.AsyncClient, provider_id: str, model: str,
-        messages: List[Dict], temperature: float, max_tokens: int, timeout: int
+        messages: List[Dict], temperature: float, max_tokens: int, timeout: int,
+        response_format: Optional[Any] = None,
     ) -> Optional[Dict[str, Any]]:
         """Chat via OpenAI-compatible /v1/chat/completions endpoint."""
-        payload = {
+        payload: Dict[str, Any] = {
             "model": model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        if response_format is not None:
+            payload["response_format"] = {"type": "json_object"}
 
         # OpenAI-compatible uses /chat/completions (base_url already has /v1)
         resp = await client.post(

@@ -247,6 +247,7 @@ captionsManager = (function() {
 
         var out = {
             success: true,
+            projectPath: (app.project && app.project.path) ? String(app.project.path) : "",
             name: seq.name,
             id: seq.sequenceID,
             width: seq.frameSizeHorizontal,
@@ -779,9 +780,104 @@ captionsManager = (function() {
                  start: start, end: end, removed: removed, item: String(item.name || "") };
     }
 
+    /**
+     * Active sequence info PLUS EditFlow caption overlay clips sitting on V2..Vn.
+     * Cheap: skips V1 camera footage and all audio tracks; never touches QE.
+     */
+    function sequenceCaptionContext(options) {
+        var info = sequenceInfo(options);
+        if (!info || info.success === false) return info;
+        var seq = app.project ? app.project.activeSequence : null;
+        if (!seq) return info;
+
+        var zero = info.zeroPoint || 0;
+        var overlays = [];
+        try {
+            for (var v = 1; v < seq.videoTracks.numTracks; v++) {
+                var tr = seq.videoTracks[v];
+                var trMuted = false;
+                try { trMuted = tr.isMuted(); } catch (eM) {}
+                for (var c = 0; c < tr.clips.numItems; c++) {
+                    var clip = tr.clips[c];
+                    if (!clip || !clip.projectItem) continue;
+                    if (!isOverlayItem(clip.projectItem)) continue;
+                    var p = "";
+                    try { p = String(clip.projectItem.getMediaPath() || ""); } catch (eP) {}
+                    var off = false;
+                    try { off = clip.disabled === true || trMuted === true; } catch (eD) {}
+                    var cStart = Math.max(0, timeSec(clip.start) - zero);
+                    var cEnd = Math.max(cStart, timeSec(clip.end) - zero);
+                    overlays.push({
+                        path: p,
+                        name: String(clip.name || clip.projectItem.name || ""),
+                        track: v,
+                        trackName: "V" + (v + 1),
+                        start: Math.round(cStart * 1000) / 1000,
+                        end: Math.round(cEnd * 1000) / 1000,
+                        disabled: off
+                    });
+                }
+            }
+        } catch (eScan) {}
+
+        info.overlayClips = overlays;
+        return info;
+    }
+
+    /**
+     * Bind Premiere's onActiveSequenceChanged hook once per ExtendScript session
+     * and dispatch a CSXSEvent ("com.editflow.ai.activeSequenceChanged") to the
+     * CEP panel so sequence switches notify immediately with zero polling lag.
+     */
+    function bindSequenceEvents(options) {
+        try {
+            if ($.global.__editflowSeqEventBound === true) {
+                return { success: true, alreadyBound: true };
+            }
+            if (typeof app === "undefined" || !app || typeof app.bind !== "function") {
+                return { success: true, supported: false };
+            }
+            var hasPlugPlug = false;
+            try {
+                if (typeof CSXSEvent === "undefined") {
+                    new ExternalObject("lib:PlugPlugExternalObject");
+                }
+                hasPlugPlug = (typeof CSXSEvent !== "undefined");
+            } catch (ePP) {
+                hasPlugPlug = false;
+            }
+            if (!hasPlugPlug) {
+                return { success: true, supported: false };
+            }
+
+            $.global.__editflowEmitSeqChanged = function () {
+                try {
+                    var seq = (app && app.project) ? app.project.activeSequence : null;
+                    var payload = {
+                        projectPath: (app && app.project && app.project.path) ? String(app.project.path) : "",
+                        id: seq ? String(seq.sequenceID || "") : "",
+                        name: seq ? String(seq.name || "") : ""
+                    };
+                    var ev = new CSXSEvent();
+                    ev.type = "com.editflow.ai.activeSequenceChanged";
+                    ev.data = editflowUtils.safeStringify(payload);
+                    ev.dispatch();
+                } catch (eEmit) {}
+            };
+
+            app.bind("onActiveSequenceChanged", $.global.__editflowEmitSeqChanged);
+            $.global.__editflowSeqEventBound = true;
+            return { success: true, supported: true, bound: true };
+        } catch (eBind) {
+            return { success: true, supported: false, warning: String(eBind) };
+        }
+    }
+
     return {
         importSRTAsCaptionTrack: importSRTAsCaptionTrack,
         sequenceInfo: sequenceInfo,
+        sequenceCaptionContext: sequenceCaptionContext,
+        bindSequenceEvents: bindSequenceEvents,
         sequenceAudioClips: sequenceAudioClips,
         captureSequenceFrame: captureSequenceFrame,
         placeOverlay: placeOverlay

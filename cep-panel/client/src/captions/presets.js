@@ -141,6 +141,7 @@ export function saveUserPreset(preset) {
     motion: Object.assign({}, preset.motion || {}),
     grouping: Object.assign({}, preset.grouping || {}),
     layout: Object.assign({}, preset.layout || {}),
+    timing: Object.assign({}, preset.timing || {}),
   };
   const existingIdx = list.findIndex((p) => p.id === id);
   if (existingIdx !== -1) {

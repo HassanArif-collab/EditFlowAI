@@ -34,6 +34,7 @@ from ..services.subtitles.cue_builder import (
     remap_kept_words_to_output,
 )
 from ..services.subtitles.animated_overlay import OverlayStyle, render_overlay
+from ..services.subtitles.caption_store import CaptionProjectStore
 from ..services.subtitles.look_library import CaptionLookLibrary
 from ..services.subtitles.presets import load_presets
 from ..services.subtitles.srt_export import cues_to_srt
@@ -91,6 +92,12 @@ def _look_library() -> CaptionLookLibrary:
     return CaptionLookLibrary(get_settings().DATA_DIR / "caption_looks.sqlite3")
 
 
+def _caption_store() -> CaptionProjectStore:
+    from ..config import get_settings
+
+    return CaptionProjectStore(get_settings().DATA_DIR / "caption_projects.sqlite3")
+
+
 def _look_operation(operation, *args, **kwargs):
     try:
         return operation(*args, **kwargs)
@@ -120,6 +127,14 @@ def save_caption_look(look: dict[str, Any]):
     return {"look": _look_operation(_look_library().save, look)}
 
 
+@router.put("/looks/{look_id}")
+def update_caption_look(look_id: str, look: dict[str, Any]):
+    try:
+        return {"look": _look_operation(_look_library().update, look_id, look)}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Caption look not found.") from exc
+
+
 @router.post("/looks/import")
 def import_caption_looks(req: CaptionLookImport):
     return _look_operation(_look_library().import_legacy, req.looks, restore=req.restore)
@@ -130,6 +145,98 @@ def delete_caption_look(req: CaptionLookDelete):
     if not _look_operation(_look_library().delete, req.id):
         raise HTTPException(status_code=404, detail="Caption look not found.")
     return {"deleted": req.id}
+
+
+# ── Per-sequence durable caption state & rendered overlay sidecars ────
+
+class SequenceStateSaveReq(BaseModel):
+    sequence_id: str = Field(min_length=1, max_length=200)
+    project_path: str = ""
+    sequence_name: str = ""
+    words: list[dict[str, Any]] = Field(default_factory=list)
+    settings: dict[str, Any] = Field(default_factory=dict)
+    chapters: list[dict[str, Any]] = Field(default_factory=list)
+    audio_url: str = ""
+    audio_range_in: float = 0.0
+    source_name: str = ""
+    preset_name: str = ""
+    overlay_path: str = ""
+    t_start: float = 0.0
+    duration: float = 0.0
+
+
+class SequenceStateResolveReq(BaseModel):
+    sequence_id: str = ""
+    project_path: str = ""
+    sequence_name: str = ""
+    overlay_clips: list[dict[str, Any]] = Field(default_factory=list)
+    playhead: float = 0.0
+    preferred_overlay_path: str = ""
+
+
+class RenderSnapshotReq(BaseModel):
+    overlay_path: str = Field(min_length=1, max_length=1000)
+    sequence_id: str = ""
+    project_path: str = ""
+    sequence_name: str = ""
+    words: list[dict[str, Any]] = Field(default_factory=list)
+    settings: dict[str, Any] = Field(default_factory=dict)
+    chapters: list[dict[str, Any]] = Field(default_factory=list)
+    audio_url: str = ""
+    audio_range_in: float = 0.0
+    source_name: str = ""
+    preset_name: str = ""
+    t_start: float = 0.0
+    duration: float = 0.0
+
+
+@router.put("/sequence-state")
+def save_sequence_caption_state(req: SequenceStateSaveReq):
+    try:
+        return _caption_store().save_sequence_state(
+            sequence_id=req.sequence_id,
+            project_path=req.project_path,
+            sequence_name=req.sequence_name,
+            state=req.model_dump(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (sqlite3.Error, OSError) as exc:
+        logger.exception("Failed saving sequence caption state")
+        raise HTTPException(status_code=503, detail="Could not save sequence caption state.") from exc
+
+
+@router.post("/sequence-state/resolve")
+def resolve_sequence_caption_state(req: SequenceStateResolveReq):
+    try:
+        return _caption_store().resolve_sequence_state(
+            sequence_id=req.sequence_id,
+            project_path=req.project_path,
+            sequence_name=req.sequence_name,
+            overlay_clips=req.overlay_clips,
+            playhead=req.playhead,
+            preferred_overlay_path=req.preferred_overlay_path,
+        )
+    except (sqlite3.Error, OSError) as exc:
+        logger.exception("Failed resolving sequence caption state")
+        raise HTTPException(status_code=503, detail="Could not load saved sequence captions.") from exc
+
+
+@router.post("/render-snapshot")
+def save_caption_render_snapshot(req: RenderSnapshotReq):
+    try:
+        return _caption_store().save_render_snapshot(
+            overlay_path=req.overlay_path,
+            sequence_id=req.sequence_id,
+            project_path=req.project_path,
+            sequence_name=req.sequence_name,
+            state=req.model_dump(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (sqlite3.Error, OSError) as exc:
+        logger.exception("Failed saving caption render snapshot")
+        raise HTTPException(status_code=503, detail="Could not save caption render snapshot.") from exc
 
 
 class SrtReq(BaseModel):
@@ -534,12 +641,14 @@ async def encode_start(req: EncodeStartReq):
     from ..services.subtitles.animated_overlay import _ffmpeg_path
 
     stem = "".join(ch if ch.isalnum() or ch in " -_" else "_" for ch in (req.name or "Captions")).strip()[:60]
+    render_tag = _uuid.uuid4().hex[:6]
     out = (get_settings().DATA_DIR / "output" / "captions" /
-           f"EditFlow Captions - {stem or 'Captions'} - {_time.strftime('%Y%m%d-%H%M%S')}-{_uuid.uuid4().hex[:6]}.mov")
+           f"EditFlow Captions - {stem or 'Captions'} - {_time.strftime('%Y%m%d-%H%M%S')}-{render_tag}.mov")
     try:
         job = await asyncio.to_thread(
             encoder.start, _ffmpeg_path(), out, req.width, req.height, req.band_y,
-            req.band_h if req.band_h is not None else req.height, req.fps_num, req.fps_den, req.codec)
+            req.band_h if req.band_h is not None else req.height, req.fps_num, req.fps_den, req.codec,
+            comment=f"editflow_captions_v1:{render_tag}")
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=clean_system_error(exc, target_path=out)) from exc
     return {"job_id": job.id, "path": str(job.path), "frame_bytes": job.frame_bytes}
@@ -584,71 +693,311 @@ async def encode_cancel(job_id: str):
     return {"cancelled": await asyncio.to_thread(encoder.cancel, job_id)}
 
 
+class GlossaryReq(BaseModel):
+    terms: str = ""
+    scope: str = "global"
+
+
 class CorrectReq(BaseModel):
     words: list[dict]
-    language: str = "ur"
+    language: str = "en"
     vocab: str = ""
     context: str = ""
-    model: Optional[str] = None       # None = the panel's active chat model
+    model: Optional[str] = None       # None = active/recommended Ollama Cloud or local text model
+    fix_capitalization: bool = True
+    fix_punctuation: bool = True
+    fix_spelling: bool = True
+    use_glossary: bool = True
+    use_llm: bool = True
+
+
+class AutoHighlightReq(BaseModel):
+    words: list[dict]
+    intensity: str = "balanced"       # subtle | balanced | punchy
+    mode: str = "replace"             # replace | merge
+    max_words_per_caption: int = 4
+    language: str = "en"
+    vocab: str = ""
+    context: str = ""
+    model: Optional[str] = None
+
+
+def _guard_vram_for_caption_ai(model_name: str) -> dict[str, Any]:
+    """Ensure local GPU VRAM is safe before running a local LLM; skip completely for :cloud models."""
+    from ..services.provider_service import is_ollama_cloud_model
+
+    if is_ollama_cloud_model(model_name):
+        return {"mode": "cloud", "vram_freed": False}
+    try:
+        free_mb, total_mb = whisper_service._query_gpu_vram_mb()
+        loaded = getattr(whisper_service, "_model", None) is not None
+        if loaded and total_mb > 0 and free_mb < 4800:
+            whisper_service.unload_model()
+            logger.info("captions.ai: unloaded Whisper from GPU (free VRAM was %d MiB) before local Ollama pass", free_mb)
+            return {"mode": "local", "vram_freed": True, "free_vram_mb": free_mb}
+        return {"mode": "local", "vram_freed": False, "free_vram_mb": free_mb}
+    except Exception:  # noqa: BLE001
+        return {"mode": "local", "vram_freed": False}
+
+
+def _merge_vocab_terms(saved_terms: str, request_terms: str) -> str:
+    parts = [s.strip() for s in (saved_terms or "", request_terms or "") if s and s.strip()]
+    return ", ".join(parts)
+
+
+@router.get("/ai/status")
+async def caption_ai_status(refresh: bool = False):
+    """Return Ollama Cloud/local status, recommended models, VRAM info, and saved glossary."""
+    from ..services.provider_service import provider_service
+
+    status = await provider_service.get_caption_ai_status(fetch_cloud_catalog=refresh)
+    glossary = _caption_store().get_glossary("global")
+    try:
+        free_mb, total_mb = whisper_service._query_gpu_vram_mb()
+    except Exception:  # noqa: BLE001
+        free_mb, total_mb = 0, 0
+    return {
+        **status,
+        "glossary": glossary.get("terms", ""),
+        "free_vram_mb": free_mb,
+        "total_vram_mb": total_mb,
+        "whisper_loaded": getattr(whisper_service, "_model", None) is not None,
+    }
+
+
+@router.put("/ai/glossary")
+def save_caption_ai_glossary(req: GlossaryReq):
+    """Persist custom brand / proper-noun vocabulary for caption proofreading."""
+    try:
+        return _caption_store().save_glossary(req.terms, scope=req.scope)
+    except (sqlite3.Error, OSError) as exc:
+        logger.exception("Failed saving caption glossary")
+        raise HTTPException(status_code=503, detail="Could not save vocabulary glossary.") from exc
 
 
 @router.post("/correct")
 async def correct_transcript(req: CorrectReq):
-    """AI pass over a transcript: fix mishearings, keep every timestamp.
-
-    The model may only return indexed 1:1 word replacements, so the word
-    count — and therefore the timing of every later word — cannot change.
-    Anything malformed is dropped rather than applied.
+    """AI + glossary proofreading pass over a transcript: fixes capitalization,
+    proper nouns, punctuation, and mishearings while strictly preserving every timestamp.
     """
-    from ..services.provider_service import provider_service
+    import time as _time
+
+    from ..services.provider_service import is_ollama_cloud_model, provider_service
     from ..services.subtitles.transcript_corrector import (
-        apply_corrections, build_prompt, chunk_words, parse_corrections,
+        CORRECTION_SCHEMA,
+        apply_corrections,
+        apply_glossary_phrases,
+        build_prompt,
+        chunk_words_with_context,
+        parse_corrections,
     )
 
+    t0 = _time.perf_counter()
     words = req.words or []
     if not words:
         raise HTTPException(status_code=400, detail="No words to correct.")
 
+    saved_glossary = ""
+    if req.use_glossary:
+        try:
+            saved_glossary = _caption_store().get_glossary("global").get("terms", "")
+        except Exception:  # noqa: BLE001
+            saved_glossary = ""
+    merged_vocab = _merge_vocab_terms(saved_glossary, req.vocab)
+
+    working_words = [dict(w) for w in words]
+    glossary_changes: list[dict] = []
+    if req.use_glossary and merged_vocab:
+        g_res = apply_glossary_phrases(working_words, merged_vocab)
+        working_words = g_res["words"]
+        glossary_changes = g_res["changes"]
+
+    target_model = (req.model or "").strip()
+    if not target_model:
+        try:
+            st = await provider_service.get_caption_ai_status(fetch_cloud_catalog=False)
+            target_model = st.get("default_model") or ""
+        except Exception:  # noqa: BLE001
+            target_model = ""
+
     all_corrections: list[dict] = []
     failures: list[str] = []
-    for offset, chunk in chunk_words(words, 220):
-        prompt = build_prompt(chunk, language=req.language, vocab=req.vocab,
-                              context=req.context)
+    used_model = target_model
+    is_cloud = is_ollama_cloud_model(target_model)
+
+    if req.use_llm:
+        _guard_vram_for_caption_ai(target_model)
+        for win_start, act_start, act_end, window_words in chunk_words_with_context(working_words, size=120, overlap=8):
+            prompt = build_prompt(
+                window_words,
+                language=req.language,
+                vocab=merged_vocab,
+                context=req.context,
+                fix_capitalization=req.fix_capitalization,
+                fix_punctuation=req.fix_punctuation,
+                fix_spelling=req.fix_spelling,
+                active_start=act_start,
+                active_end=act_end,
+            )
+            try:
+                resp = await provider_service.chat(
+                    messages=[{"role": "user", "content": prompt}],
+                    model=target_model or None,
+                    temperature=0,
+                    max_tokens=2048,
+                    response_format=CORRECTION_SCHEMA,
+                    keep_alive="2m",
+                    think=False,
+                )
+            except Exception as exc:  # noqa: BLE001 — one bad chunk must not lose the rest
+                failures.append(f"words {win_start + act_start}-{win_start + act_end}: {exc}")
+                continue
+            if resp.get("error"):
+                failures.append(f"words {win_start + act_start}-{win_start + act_end}: {resp['error']}")
+                continue
+            if resp.get("model"):
+                used_model = resp["model"]
+                is_cloud = bool(resp.get("is_cloud", is_ollama_cloud_model(used_model)))
+            for c in parse_corrections(resp.get("response", ""), len(window_words)):
+                if act_start <= c["i"] < act_end:
+                    all_corrections.append({"i": win_start + c["i"], "to": c["to"]})
+
+    result = apply_corrections(
+        working_words,
+        all_corrections,
+        vocab=merged_vocab,
+        fix_capitalization=req.fix_capitalization,
+        fix_punctuation=req.fix_punctuation,
+        fix_spelling=req.fix_spelling,
+    )
+    final_words = result["words"]
+    llm_changes = result["changes"]
+
+    # Post-pass: ensure user glossary brand spellings survive after LLM punctuation
+    if req.use_glossary and merged_vocab:
+        post_g = apply_glossary_phrases(final_words, merged_vocab)
+        final_words = post_g["words"]
+        if post_g["changes"]:
+            glossary_changes.extend(post_g["changes"])
+
+    if result["rejected"]:
+        logger.warning("captions.correct: rejected %d implausible correction(s), applied %d — e.g. %s",
+                       len(result["rejected"]), len(llm_changes), result["rejected"][:3])
+
+    # Compute net changes compared against original input words
+    net_changes = []
+    for idx, (orig, final) in enumerate(zip(words, final_words)):
+        b = str(orig.get("word", orig.get("text", "")))
+        a = str(final.get("word", final.get("text", "")))
+        if b != a:
+            net_changes.append({"i": idx, "from": b, "to": a, "start": final.get("start")})
+
+    return {
+        "words": final_words,
+        "applied": len(net_changes),
+        "glossary_applied": len(glossary_changes),
+        "llm_applied": len(llm_changes),
+        "changes": net_changes,
+        "rejected": result["rejected"],
+        "failures": failures,
+        "model": used_model or None,
+        "is_cloud": is_cloud,
+        "elapsed_ms": round((_time.perf_counter() - t0) * 1000),
+    }
+
+
+@router.post("/auto-highlight")
+async def auto_highlight_transcript(req: AutoHighlightReq):
+    """AI pass via Ollama Cloud/local to mark key editorial words with emphasis=True."""
+    import time as _time
+
+    from ..services.provider_service import is_ollama_cloud_model, provider_service
+    from ..services.subtitles.caption_highlighter import (
+        HIGHLIGHT_SCHEMA,
+        build_highlight_prompt,
+        filter_and_apply_highlights,
+        normalize_intensity,
+        parse_highlights,
+    )
+    from ..services.subtitles.transcript_corrector import chunk_words
+
+    t0 = _time.perf_counter()
+    words = req.words or []
+    if not words:
+        raise HTTPException(status_code=400, detail="No words to highlight.")
+
+    saved_glossary = ""
+    try:
+        saved_glossary = _caption_store().get_glossary("global").get("terms", "")
+    except Exception:  # noqa: BLE001
+        saved_glossary = ""
+    merged_vocab = _merge_vocab_terms(saved_glossary, req.vocab)
+
+    target_model = (req.model or "").strip()
+    if not target_model:
+        try:
+            st = await provider_service.get_caption_ai_status(fetch_cloud_catalog=False)
+            target_model = st.get("default_model") or ""
+        except Exception:  # noqa: BLE001
+            target_model = ""
+
+    _guard_vram_for_caption_ai(target_model)
+    intensity = normalize_intensity(req.intensity)
+
+    all_picks: list[dict[str, int]] = []
+    failures: list[str] = []
+    used_model = target_model
+    is_cloud = is_ollama_cloud_model(target_model)
+
+    for offset, chunk in chunk_words(words, size=160):
+        prompt = build_highlight_prompt(
+            chunk,
+            intensity=intensity,
+            max_words_per_caption=req.max_words_per_caption,
+            language=req.language,
+            vocab=merged_vocab,
+            context=req.context,
+        )
         try:
             resp = await provider_service.chat(
                 messages=[{"role": "user", "content": prompt}],
-                model=req.model,
-                temperature=0,          # corrections are not a creative task
+                model=target_model or None,
+                temperature=0.1,
                 max_tokens=2048,
+                response_format=HIGHLIGHT_SCHEMA,
+                keep_alive="2m",
+                think=False,
             )
-        except Exception as exc:  # noqa: BLE001 — one bad chunk must not lose the rest
+        except Exception as exc:  # noqa: BLE001
             failures.append(f"words {offset}-{offset + len(chunk)}: {exc}")
             continue
         if resp.get("error"):
             failures.append(f"words {offset}-{offset + len(chunk)}: {resp['error']}")
             continue
-        for c in parse_corrections(resp.get("response", ""), len(chunk)):
-            all_corrections.append({"i": c["i"] + offset, "to": c["to"]})
+        if resp.get("model"):
+            used_model = resp["model"]
+            is_cloud = bool(resp.get("is_cloud", is_ollama_cloud_model(used_model)))
+        for p in parse_highlights(resp.get("response", ""), len(chunk)):
+            all_picks.append({"i": p["i"] + offset, "score": p["score"]})
 
-    result = apply_corrections(words, all_corrections, vocab=req.vocab)
-    if result["rejected"]:
-        # a model that mostly gets refused is the wrong model for this job —
-        # say so in the log so the failure isn't silent
-        logger.warning("captions.correct: rejected %d implausible correction(s), "
-                       "applied %d — e.g. %s",
-                       len(result["rejected"]), result["applied"],
-                       result["rejected"][:3])
-    try:
-        active_model = (provider_service.get_active_chat() or {}).get("model")
-    except Exception:  # noqa: BLE001
-        active_model = None
+    if failures and not all_picks:
+        raise HTTPException(status_code=502, detail=failures[0])
+
+    applied = filter_and_apply_highlights(
+        words,
+        all_picks,
+        intensity=intensity,
+        mode=req.mode,
+        vocab=merged_vocab,
+    )
     return {
-        "words": result["words"],
-        "applied": result["applied"],
-        "changes": result["changes"],
-        "rejected": result["rejected"],
+        **applied,
+        "intensity": intensity,
+        "mode": req.mode,
         "failures": failures,
-        "model": active_model if not req.model else req.model,
+        "model": used_model or None,
+        "is_cloud": is_cloud,
+        "elapsed_ms": round((_time.perf_counter() - t0) * 1000),
     }
 
 

@@ -69,6 +69,17 @@ class CaptionLookLibrary:
                 raise ValueError("The save ID belongs to a different or deleted look.")
         return self._look(look_id, payload)
 
+    def update(self, look_id: str, look: dict) -> dict:
+        if not isinstance(look_id, str) or not re.fullmatch(r"user_[a-zA-Z0-9_-]{1,80}", look_id):
+            raise ValueError("Invalid look ID.")
+        payload = self._payload(look)
+        with closing(self._connect()) as db, db:
+            row = db.execute("SELECT deleted FROM looks WHERE id = ?", (look_id,)).fetchone()
+            if not row or row[0]:
+                raise KeyError(look_id)
+            db.execute("UPDATE looks SET payload = ? WHERE id = ? AND deleted = 0", (payload, look_id))
+        return self._look(look_id, payload)
+
     def import_legacy(self, looks: list[dict], *, restore: bool = False) -> dict:
         imported, skipped = 0, 0
         with closing(self._connect()) as db, db:

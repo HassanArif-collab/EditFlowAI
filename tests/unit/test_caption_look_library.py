@@ -39,3 +39,39 @@ def test_legacy_ids_can_collide_and_deleted_looks_only_return_on_restore(tmp_pat
     assert library.import_legacy([original, other])["imported"] == 0
     assert [item["name"] for item in library.list()] == ["Second"]
     assert library.import_legacy([original], restore=True)["imported"] == 1
+
+
+def test_update_look_preserves_id_and_stores_full_motion_and_timing(tmp_path, monkeypatch):
+    path = tmp_path / "looks.sqlite3"
+    monkeypatch.setattr(captions, "_look_library", lambda: CaptionLookLibrary(path))
+    app = FastAPI()
+    app.include_router(captions.router)
+    look_id = "user_" + "b" * 32
+    initial = {
+        "id": look_id,
+        "name": "Jamia Masjid",
+        "style": {"fontFamily": "Inter", "color": "#ffffff"},
+        "motion": {"preset": "fade_up", "duration": 0.28, "highlight": "none"},
+        "layout": {"posX": 50, "posY": 72},
+        "grouping": {"maxWords": 4, "maxLines": 2},
+        "timing": {"exit": "fade", "exitDuration": 0.08},
+    }
+    updated = {
+        **initial,
+        "motion": {"preset": "pop", "duration": 0.2, "intensity": 1.3, "highlight": "box", "spokenDim": False},
+        "timing": {"exit": "cut", "exitDuration": 0.04, "minDuration": 0.5, "maxHold": 0.6, "offset": 0, "tailHold": 0.5},
+    }
+    with TestClient(app) as client:
+        assert client.post("/captions/looks", json=initial).status_code == 200
+        res = client.put(f"/captions/looks/{look_id}", json=updated)
+        assert res.status_code == 200
+        body = res.json()["look"]
+        assert body["id"] == look_id
+        assert body["motion"]["preset"] == "pop"
+        assert body["motion"]["highlight"] == "box"
+        assert body["timing"]["exit"] == "cut"
+
+        # Missing or deleted look returns 404
+        assert client.put("/captions/looks/user_" + "f" * 32, json=updated).status_code == 404
+        assert client.post("/captions/looks/delete", json={"id": look_id}).status_code == 200
+        assert client.put(f"/captions/looks/{look_id}", json=updated).status_code == 404

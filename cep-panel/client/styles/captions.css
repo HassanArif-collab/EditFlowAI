@@ -59,6 +59,17 @@
 .cc-seq b { color: var(--cc-text); font-weight: 600; }
 .cc-warn-text { color: var(--cc-warn); }
 
+/* 1-click sequence switch confirmation banner */
+.cc-seq-banner {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 6px 10px; padding: 7px 10px; background: #1a2d42; border-bottom: 1px solid #2e5984;
+  font-size: 11px; color: #dbeafe;
+}
+.cc-seq-banner-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 180px; }
+.cc-seq-banner-text strong { color: #ffffff; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cc-seq-banner-text span { color: #a7c9ed; font-size: 10.5px; line-height: 1.3; }
+.cc-seq-banner-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+
 /* preview */
 .cc-stage {
   flex: none;
@@ -136,7 +147,7 @@
 .cc-tab.cc-active { color: var(--cc-bright); border-bottom-color: var(--cc-accent); }
 
 /* body + sections */
-.cc-body { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 12px 14px; }
+.cc-body { position: relative; flex: 1; min-height: 0; overflow-y: auto; padding: 4px 12px 14px; }
 .cc-body::-webkit-scrollbar { width: 9px; }
 .cc-body::-webkit-scrollbar-thumb { background: #444; border-radius: 5px; border: 2px solid var(--cc-bg); }
 .cc-sec { padding: 10px 0 8px; border-bottom: 1px solid #2c2c2c; }
@@ -178,8 +189,8 @@
 .cc-seg button:hover { background: var(--cc-hover); }
 .cc-seg button.cc-on { background: var(--cc-accent); color: #fff; font-weight: 600; }
 
-.cc-toggle { display: flex; align-items: center; gap: 8px; margin: 7px 0; cursor: pointer; }
-.cc-toggle input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.cc-toggle { position: relative; display: flex; align-items: center; gap: 8px; margin: 7px 0; cursor: pointer; }
+.cc-toggle input { position: absolute; top: 0; left: 0; margin: 0; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
 .cc-switch { position: relative; flex: none; width: 28px; height: 16px; border-radius: 8px; background: #4a4a4a; transition: background .15s; }
 .cc-switch::after { content: ''; position: absolute; left: 2px; top: 2px; width: 12px; height: 12px; border-radius: 50%; background: #ddd; transition: transform .15s; }
 .cc-toggle input:checked + .cc-switch { background: var(--cc-accent); }
@@ -276,6 +287,8 @@
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
 }
 .cc-tile.cc-on { border-color: var(--cc-accent); box-shadow: 0 0 0 1px var(--cc-accent); color: var(--cc-bright); }
+.cc-tile-meta { font-size: 9.5px; font-weight: 500; color: var(--cc-dim); line-height: 1.1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cc-tile.cc-on .cc-tile-meta { color: var(--cc-accent-2); }
 .cc-tile-cv { width: 100%; height: auto; aspect-ratio: 9 / 5; border-radius: 3px; display: block; background: #3b4048; }
 
 /* user preset cards */
@@ -318,6 +331,25 @@
 .cc-cutbar-label {
   font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.6px; color: var(--cc-dim);
 }
+
+/* AI Polish (Ollama Cloud / Local) toolbar + options drawer */
+.cc-aibar {
+  margin: 4px 0 8px; padding: 6px 8px; border-radius: 6px;
+  background: #1d2430; border: 1px solid #2c3e55;
+}
+.cc-aibar-row { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
+.cc-ai-pill {
+  margin-left: auto; font-size: 10px; font-weight: 600; padding: 2px 6px; border-radius: 10px;
+  white-space: nowrap;
+}
+.cc-ai-ok { background: rgba(45, 157, 120, 0.18); color: #6ee7b7; border: 1px solid rgba(45, 157, 120, 0.35); }
+.cc-ai-warn { background: rgba(230, 134, 25, 0.16); color: #fbbf24; border: 1px solid rgba(230, 134, 25, 0.35); }
+.cc-ai-drawer {
+  margin-top: 8px; padding-top: 8px; border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.cc-ai-checks { margin-top: 4px; }
+.cc-ai-glossary { height: 58px !important; min-height: 44px; margin: 2px 0 0 !important; font-family: inherit !important; }
+.cc-aibar code { font: 10.5px "Consolas", monospace; padding: 1px 4px; border-radius: 3px; background: rgba(0, 0, 0, 0.35); color: #e2e8f0; }
 
 /* transcript */
 .cc-txbar { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 2px; padding: 6px 0; background: var(--cc-bg); }

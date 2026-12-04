@@ -12,8 +12,8 @@
  * Every control is declared with data-bind="section.key" and handled by ONE
  * input handler, so a control cannot silently do nothing.
  */
-import { apiGet, apiPost, apiUpload, getBaseUrl } from './api.js';
-import { isExtendScriptAvailable, callExtendScript } from './extendscript.js';
+import { apiGet, apiPost, apiPut, apiUpload, getBaseUrl } from './api.js';
+import { isExtendScriptAvailable, callExtendScript, addCSXSEventListener } from './extendscript.js';
 import * as M from './captions/model.js';
 import { drawFrame, STYLE_DEFAULTS, normalizeHex as _importedNormalizeHex } from './captions/render.js';
 import { BUNDLED, ensureFont, makeMeasurer, listSystemFonts, injectFontStyles, weightName } from './captions/fonts.js';
@@ -47,10 +47,18 @@ const DEFAULTS = {
   timing: Object.assign({}, M.TIMING_DEFAULTS),
   output: { codec: 'prores' },
   transcribe: { language: 'en', engine: 'auto' },
+  ai: {
+    model: 'deepseek-v4.1-flash:cloud',
+    intensity: 'balanced',
+    highlightMode: 'replace',
+    fixCapitalization: true,
+    fixPunctuation: true,
+    fixSpelling: true,
+  },
 };
 
-const PREVIEW_SEQ = { name: 'Preview', id: 'preview', width: 1080, height: 1920,
-                      fps: { num: 30, den: 1 }, duration: 0, live: false };
+const PREVIEW_SEQ = { name: 'Preview', id: 'preview', projectPath: '', width: 1080, height: 1920,
+                      fps: { num: 30, den: 1 }, duration: 0, live: false, overlayClips: [] };
 
 const S = {
   settings: null,
@@ -92,16 +100,31 @@ const S = {
   audioMuted: false,
   audioRangeIn: 0,
   chapters: [],
+  pendingSwitch: null,   // { seq, resolved, dismissed } — 1-click switch banner
+  resolvedOverlays: [],  // timeline EditFlow .mov caption clips with metadata
+  activeOverlayPath: '',
+  syncNote: '',
+  aiOptionsOpen: false,
+  aiStatus: null,        // cached /api/captions/ai/status payload
+  aiGlossary: '',        // saved proper-noun / brand vocabulary
 };
 
 let root = null;
 let rafId = 0;
 let lastTick = 0;
 let saveTimer = 0;
+let seqSaveTimer = 0;
+let seqCheckTimer = 0;
+let seqCheckInFlight = false;
+let seqEventBound = false;
+let hydratingState = false;
+let glossarySaveTimer = 0;
+let aiStatusRequest = null;
 let libraryLooks = loadUserPresets();
 let libraryRequest = null;
 let legacyMigrated = false;
 let pendingLook = null;
+let lastAppliedUserLookId = null;
 let lookMutation = false;
 let pickerPath = null;
 let previewBuffer = null;
@@ -109,6 +132,26 @@ let previewSize = null;
 let previewFault = '';
 let styleSample = null;
 const lookGroups = ['style', 'motion', 'layout', 'grouping', 'timing'];
+const MOTION_SHORT_LABELS = {
+  fade_up: 'Fade up',
+  pop: 'Pop',
+  bounce: 'Bounce',
+  typewriter: 'Type',
+  karaoke: 'Karaoke',
+  slide_up: 'Slide up',
+  fade: 'Fade',
+  none: 'Static',
+};
+function formatMotionSummary(motion) {
+  const m = Object.assign({}, M.MOTION_DEFAULTS, motion || {});
+  const base = MOTION_SHORT_LABELS[m.preset] || m.preset || 'Fade up';
+  const hl = M.highlightMode(m);
+  if (hl && hl !== 'none' && !(m.preset === 'karaoke' && hl === 'color')) {
+    const hlLbl = hl === 'box' ? 'Box' : hl === 'scale' ? 'Grow' : 'Color';
+    return `${base} · ${hlLbl}`;
+  }
+  return base;
+}
 
 /* ── tiny helpers ─────────────────────────────────────────────── */
 
@@ -225,6 +268,143 @@ function saveSettingsSoon() {
   saveTimer = setTimeout(() => {
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(S.settings)); } catch (_) { /* quota */ }
   }, 250);
+  if (!hydratingState) saveSequenceStateSoon();
+}
+
+function buildSequenceStatePayload(extra) {
+  const presetObj = S.settings && S.settings.preset ? findPreset(S.settings.preset) : null;
+  const settingsSnapshot = {};
+  lookGroups.forEach((g) => {
+    settingsSnapshot[g] = deepMerge(DEFAULTS[g], (S.settings && S.settings[g]) || {});
+  });
+  settingsSnapshot.preset = (S.settings && S.settings.preset) || 'custom';
+  settingsSnapshot.output = Object.assign({}, DEFAULTS.output, (S.settings && S.settings.output) || {});
+  settingsSnapshot.transcribe = Object.assign({}, DEFAULTS.transcribe, (S.settings && S.settings.transcribe) || {});
+  return Object.assign({
+    sequence_id: S.seq ? String(S.seq.id || '') : '',
+    project_path: S.seq ? String(S.seq.projectPath || '') : '',
+    sequence_name: S.seq ? String(S.seq.name || '') : '',
+    words: Array.isArray(S.words) ? S.words : [],
+    settings: settingsSnapshot,
+    chapters: Array.isArray(S.chapters) ? S.chapters : [],
+    audio_url: S.audioUrl || '',
+    audio_range_in: Number(S.audioRangeIn) || 0,
+    source_name: S.sourceName || '',
+    preset_name: (presetObj && presetObj.name) ? presetObj.name : '',
+    overlay_path: S.activeOverlayPath || (S.lastRender && S.lastRender.path) || '',
+    t_start: Number((S.lastRender && S.lastRender.tStart) || S.audioRangeIn || 0),
+    duration: Number((S.lastRender && S.lastRender.seconds) || (S.scene && S.scene.duration) || 0),
+  }, extra || {});
+}
+
+function saveSequenceStateSoon() {
+  if (hydratingState) return;
+  if (!S.seq || !S.seq.live || !S.seq.id || S.seq.id === 'preview') return;
+  if (!S.words.length && !(S.chapters && S.chapters.length)) return;
+  if (typeof apiPut !== 'function') return;
+  clearTimeout(seqSaveTimer);
+  seqSaveTimer = setTimeout(() => { flushSequenceState().catch(() => {}); }, 800);
+}
+
+async function flushSequenceState() {
+  clearTimeout(seqSaveTimer);
+  seqSaveTimer = 0;
+  if (hydratingState) return false;
+  if (!S.seq || !S.seq.live || !S.seq.id || S.seq.id === 'preview') return false;
+  if (!S.words.length && !(S.chapters && S.chapters.length)) return false;
+  if (typeof apiPut !== 'function') return false;
+  try {
+    await apiPut('/api/captions/sequence-state', buildSequenceStatePayload(), { timeoutMs: 5000 });
+    return true;
+  } catch (err) {
+    console.warn('[Captions] Sequence state auto-save failed:', err);
+    return false;
+  }
+}
+
+function normalizeSettingsColors(settingsObj) {
+  if (!settingsObj || !settingsObj.style) return;
+  const s = settingsObj.style;
+  const colorProps = [
+    'color', 'activeColor', 'emphasisColor', 'pillColor',
+    'strokeColor', 'shadowColor', 'bgColor', 'hlBoxColor',
+    'gradientColor', 'activeGlowColor',
+  ];
+  for (const p of colorProps) {
+    if (s[p] != null) s[p] = normalizeHex(s[p], STYLE_DEFAULTS[p] || '#ffffff');
+  }
+  if (Array.isArray(s.speakerColors)) {
+    s.speakerColors = s.speakerColors.map((c, i) =>
+      normalizeHex(c, (STYLE_DEFAULTS.speakerColors && STYLE_DEFAULTS.speakerColors[i]) || '#ffffff')
+    );
+  }
+}
+
+function applyHydratedState(resolved, seqObj) {
+  hydratingState = true;
+  try {
+    S.resolvedOverlays = Array.isArray(resolved && resolved.resolved_overlays) ? resolved.resolved_overlays : [];
+    const st = resolved && resolved.found && resolved.state ? resolved.state : null;
+    if (st) {
+      S.words = M.sanitizeWords(st.words || []).map((w, i) => {
+        const o = { id: w.id != null ? w.id : i, text: w.text, start: w.start, end: w.end };
+        if (w.hidden !== undefined) o.hidden = w.hidden;
+        if (w.emphasis) o.emphasis = true;
+        if (w.breakBefore) o.breakBefore = true;
+        if (w.speaker !== undefined) o.speaker = w.speaker;
+        if (w.emoji) o.emoji = w.emoji;
+        return o;
+      });
+      if (st.settings && typeof st.settings === 'object') {
+        const merged = deepMerge(DEFAULTS, st.settings);
+        normalizeSettingsColors(merged);
+        S.settings = merged;
+        if (merged.preset && /^user_/.test(merged.preset)) {
+          lastAppliedUserLookId = merged.preset;
+        }
+      }
+      S.chapters = Array.isArray(st.chapters) ? st.chapters : [];
+      S.sourceName = st.source_name || (seqObj && seqObj.name) || '';
+      S.activeOverlayPath = st.overlay_path || '';
+      S.sel = -1; S.history = []; S.future = []; S.editing = -1;
+      if (st.audio_url) {
+        initAudio(st.audio_url, Number(st.audio_range_in) || 0);
+      } else {
+        loadAudio();
+      }
+      saveWords();
+      saveChapters();
+      S.t = (S.words.length && S.words[0].start != null) ? S.words[0].start : 0;
+      const sum = resolved.summary || {};
+      const srcTag = resolved.source === 'timeline_overlay'
+        ? (sum.track_name ? `from ${sum.track_name} clip` : 'from timeline clip')
+        : (resolved.source === 'sequence_draft' ? 'from saved sequence draft' : 'from saved sequence');
+      const emphText = sum.emphasis_count ? ` · ${sum.emphasis_count} highlighted` : '';
+      const lookText = sum.preset_name ? ` · ${sum.preset_name}` : '';
+      S.syncNote = `Synced ${srcTag} (${S.words.length} words${emphText}${lookText})`;
+      return { hydrated: true, note: S.syncNote };
+    }
+    // No backend record yet — fall back to legacy localStorage and migrate if non-empty
+    loadWords();
+    S.activeOverlayPath = '';
+    S.syncNote = '';
+    if (S.words.length) {
+      S.t = (S.words[0].start != null) ? S.words[0].start : 0;
+      S.syncNote = `Migrated ${S.words.length} words from local draft`;
+      return { hydrated: true, migrated: true, note: S.syncNote };
+    }
+    const legacy = Array.isArray(resolved && resolved.legacy_overlays) ? resolved.legacy_overlays : [];
+    if (legacy.length) {
+      return {
+        hydrated: false,
+        legacyOverlay: legacy[0],
+        note: `Found earlier EditFlow caption clip on ${legacy[0].track_name} (rendered before auto-sync). Re-transcribe once and future edits will reload automatically.`,
+      };
+    }
+    return { hydrated: false, note: '' };
+  } finally {
+    hydratingState = false;
+  }
 }
 
 function findPreset(id) {
@@ -256,8 +436,42 @@ function reloadLookLibrary() {
 
 function currentLook(name) {
   const settings = {};
-  lookGroups.forEach((group) => { settings[group] = S.settings[group]; });
+  lookGroups.forEach((group) => {
+    settings[group] = deepMerge(DEFAULTS[group], S.settings[group] || {});
+  });
   return JSON.parse(JSON.stringify({ name, ...settings }));
+}
+
+function activeEditableUserLook() {
+  const id = (S.settings && S.settings.preset && /^user_/.test(S.settings.preset))
+    ? S.settings.preset
+    : lastAppliedUserLookId;
+  if (!id) return null;
+  return libraryLooks.find((item) => item && item.id === id) || null;
+}
+
+async function updateSavedLook() {
+  if (lookMutation) return;
+  const existing = activeEditableUserLook();
+  if (!existing) { saveLook(); return; }
+  commitPendingHexInputs();
+  const snapshot = currentLook(existing.name);
+  lookMutation = true;
+  try {
+    if (libraryRequest) await libraryRequest;
+    const { look } = await apiPut(`/api/captions/looks/${encodeURIComponent(existing.id)}`, snapshot, { timeoutMs: 5000 });
+    if (!look || look.id !== existing.id) throw new Error('No matching update receipt.');
+    libraryLooks = libraryLooks.map((item) => (item.id === look.id ? look : item));
+    S.settings.preset = look.id;
+    lastAppliedUserLookId = look.id;
+    saveSettingsSoon();
+    if ((S.tab === 'style' || S.tab === 'motion') && !pickerPath && !document.activeElement?.matches('.cc-hex-input')) renderBody();
+    setStatus(`Updated "${look.name}" (Style + ${formatMotionSummary(look.motion)}).`, 'ok');
+  } catch (err) {
+    setStatus(`Could not update "${existing.name}": ${formatUserError(err)}.`, 'error');
+  } finally {
+    lookMutation = false;
+  }
 }
 
 async function saveLook() {
@@ -279,10 +493,11 @@ async function saveLook() {
     pendingLook = null;
     if (JSON.stringify(currentLook(name)) === JSON.stringify(snapshot)) {
       S.settings.preset = look.id;
+      lastAppliedUserLookId = look.id;
       saveSettingsSoon();
     }
-    if (S.tab === 'style' && !pickerPath && !document.activeElement?.matches('.cc-hex-input')) renderBody();
-    setStatus(`Saved "${name}" to Shared Looks.`, 'ok');
+    if ((S.tab === 'style' || S.tab === 'motion') && !pickerPath && !document.activeElement?.matches('.cc-hex-input')) renderBody();
+    setStatus(`Saved "${name}" (Style + ${formatMotionSummary(look.motion)}) to Shared Looks.`, 'ok');
   } catch (err) {
     setStatus(`Could not confirm the save: ${formatUserError(err)}. Retry or use Back Up Look.`, 'error');
   } finally {
@@ -334,7 +549,8 @@ async function deleteLook(id) {
     if (result.deleted !== id) throw new Error('No matching delete receipt.');
     libraryLooks = libraryLooks.filter((item) => item.id !== id);
     if (S.settings.preset === id) { S.settings.preset = 'custom'; saveSettingsSoon(); }
-    if (S.tab === 'style') renderBody();
+    if (lastAppliedUserLookId === id) lastAppliedUserLookId = null;
+    if (S.tab === 'style' || S.tab === 'motion') renderBody();
     setStatus('Look deleted from Shared Looks.', 'info');
   } catch (err) {
     setStatus(`Could not confirm deletion: ${formatUserError(err)}.`, 'error');
@@ -349,6 +565,7 @@ function saveWords() {
     if (S.words.length) localStorage.setItem(wordsKey(), JSON.stringify(S.words));
     else localStorage.removeItem(wordsKey());
   } catch (_) { /* quota — words still live in memory */ }
+  if (!hydratingState) saveSequenceStateSoon();
 }
 function saveAudio() {
   try {
@@ -383,6 +600,7 @@ function saveChapters() {
     if (S.chapters && S.chapters.length) localStorage.setItem(chaptersKey(), JSON.stringify(S.chapters));
     else localStorage.removeItem(chaptersKey());
   } catch (_) {}
+  if (!hydratingState) saveSequenceStateSoon();
 }
 function loadChapters() {
   try {
@@ -473,11 +691,14 @@ function openCaptions() {
     window.addEventListener('editflow:ws', onWsMessage);
     renderBody();
     refreshSequence(true);
+    initSequenceSyncEvents();
   } else {
     renderBody();
-    refreshSequence(false);
+    checkSequenceSwitch();
   }
+  requestAnimationFrame(() => layoutPreview());
   if (!lookMutation) reloadLookLibrary();
+  loadCaptionAiStatus(false);
 }
 
 function closeCaptions() {
@@ -525,23 +746,120 @@ async function callCM(fn, args) {
   return callExtendScript('callModule', Object.assign({ module: 'captionsManager', fn }, args || {}));
 }
 
-async function refreshSequence(first) {
+async function fetchPremiereSeqContext() {
+  try {
+    return await callCM('sequenceCaptionContext');
+  } catch (_) {
+    // Graceful fallback if ExtendScript wasn't hot-reloaded yet
+    return await callCM('sequenceInfo');
+  }
+}
+
+function seqFromInfo(info) {
+  return {
+    name: info.name,
+    id: info.id || info.name,
+    projectPath: info.projectPath || '',
+    width: Math.round(info.width) || 1080,
+    height: Math.round(info.height) || 1920,
+    fps: info.timebase ? M.fpsFromTicks(info.timebase) : M.fpsFromNumber(info.fps),
+    duration: info.duration || 0,
+    playhead: info.playhead || 0,
+    live: true,
+    inPoint: info.inPoint != null ? info.inPoint : 0,
+    outPoint: info.outPoint != null ? info.outPoint : (info.duration || 0),
+    hasInOut: !!info.hasInOut,
+    overlayClips: Array.isArray(info.overlayClips) ? info.overlayClips : [],
+  };
+}
+
+async function resolveSeqCaptionsFromBackend(seqObj, preferredOverlayPath = '') {
+  try {
+    return await apiPost('/api/captions/sequence-state/resolve', {
+      sequence_id: seqObj.id || '',
+      project_path: seqObj.projectPath || '',
+      sequence_name: seqObj.name || '',
+      overlay_clips: seqObj.overlayClips || [],
+      playhead: Number(seqObj.playhead) || 0,
+      preferred_overlay_path: preferredOverlayPath || '',
+    }, { timeoutMs: 5000 });
+  } catch (err) {
+    console.warn('[Captions] sequence-state resolve failed:', err);
+    return { found: false, source: 'none', state: null, resolved_overlays: [], legacy_overlays: [] };
+  }
+}
+
+async function adoptSequence(nextSeq, resolved, { silent = false } = {}) {
+  await flushSequenceState();
+  S.seq = nextSeq;
+  S.pendingSwitch = null;
+  if (!S.scopeUserOverridden) {
+    S.transcribeScope = S.seq.hasInOut ? 'inout' : 'full';
+  }
+  const res = applyHydratedState(resolved, nextSeq);
+  if (res.migrated) {
+    saveSequenceStateSoon();
+  }
+  renderSeqBanner();
+  renderSeqChip();
+  layoutPreview();
+  renderBody();
+  rebuildScene({ preserveTime: true });
+  if (!silent && res.note) {
+    setStatus(res.note, res.hydrated ? 'ok' : 'info');
+  }
+}
+
+async function switchToOverlaySegment(overlayPath) {
+  if (!overlayPath || !S.seq || !S.seq.live) return;
+  const resolved = await resolveSeqCaptionsFromBackend(S.seq, overlayPath);
+  if (resolved && resolved.found) {
+    const res = applyHydratedState(resolved, S.seq);
+    renderBody();
+    rebuildScene({ preserveTime: true });
+    if (res.note) setStatus(res.note, 'ok');
+  }
+}
+
+async function refreshSequence(first, { forceHydrate = false } = {}) {
   const prevId = S.seq.id;
   if (inCEP()) {
     try {
-      const info = await callCM('sequenceInfo');
-      S.seq = {
-        name: info.name, id: info.id || info.name, width: Math.round(info.width) || 1080,
-        height: Math.round(info.height) || 1920,
-        fps: info.timebase ? M.fpsFromTicks(info.timebase) : M.fpsFromNumber(info.fps),
-        duration: info.duration || 0, playhead: info.playhead || 0, live: true,
-        inPoint: info.inPoint != null ? info.inPoint : 0,
-        outPoint: info.outPoint != null ? info.outPoint : (info.duration || 0),
-        hasInOut: !!info.hasInOut,
-      };
-      if (first || !S.scopeUserOverridden) {
+      const info = await fetchPremiereSeqContext();
+      const nextSeq = seqFromInfo(info);
+      const changed = nextSeq.id !== prevId;
+      if (first || forceHydrate) {
+        const resolved = await resolveSeqCaptionsFromBackend(nextSeq);
+        S.seq = nextSeq;
+        S.pendingSwitch = null;
+        if (first || !S.scopeUserOverridden) {
+          S.transcribeScope = S.seq.hasInOut ? 'inout' : 'full';
+        }
+        const res = applyHydratedState(resolved, nextSeq);
+        if (res.migrated) saveSequenceStateSoon();
+        renderSeqBanner();
+        renderSeqChip();
+        layoutPreview();
+        renderBody();
+        rebuildScene({ preserveTime: true });
+        if (res.note) setStatus(res.note, res.hydrated ? 'ok' : 'info');
+        return;
+      }
+      if (changed) {
+        // User switched Premiere sequences while editing — show 1-click confirmation banner
+        await flushSequenceState();
+        const resolved = await resolveSeqCaptionsFromBackend(nextSeq);
+        S.pendingSwitch = { seq: nextSeq, resolved, dismissed: false };
+        renderSeqBanner();
+        return;
+      }
+      // Same sequence: update timeline metadata (In/Out, duration, playhead, overlayClips)
+      S.seq = nextSeq;
+      S.pendingSwitch = null;
+      if (!S.scopeUserOverridden) {
         S.transcribeScope = S.seq.hasInOut ? 'inout' : 'full';
       }
+      renderSeqBanner();
     } catch (e) {
       S.seq = Object.assign({}, PREVIEW_SEQ, { error: String((e && e.message) || e) });
     }
@@ -549,14 +867,108 @@ async function refreshSequence(first) {
     const parts = String(S.settings.previewAspect || '9:16').split(':').map(Number);
     const w = parts[0] >= parts[1] ? 1920 : 1080;
     S.seq = Object.assign({}, PREVIEW_SEQ, { width: w, height: Math.round((w * parts[1]) / parts[0]) });
-  }
-  if (first || S.seq.id !== prevId) {
-    loadWords();
-    renderBody();
+    if (first || S.seq.id !== prevId) {
+      loadWords();
+      renderBody();
+    }
   }
   renderSeqChip();
   layoutPreview();
-  rebuildScene();
+  rebuildScene({ preserveTime: true });
+}
+
+async function checkSequenceSwitch() {
+  if (!inCEP() || S.busy || seqCheckInFlight) return;
+  const view = document.getElementById('captions-view');
+  if (!view || view.classList.contains('hidden')) return;
+  seqCheckInFlight = true;
+  try {
+    const info = await fetchPremiereSeqContext();
+    if (!info || !info.id) return;
+    if (info.id === S.seq.id) {
+      // Back on the currently loaded sequence — clear any pending switch banner
+      if (S.pendingSwitch) {
+        S.pendingSwitch = null;
+        renderSeqBanner();
+      }
+      S.seq = seqFromInfo(info);
+      renderSeqChip();
+      return;
+    }
+    // Already showing a banner for this exact sequence?
+    if (S.pendingSwitch && S.pendingSwitch.seq && S.pendingSwitch.seq.id === info.id) {
+      if (S.pendingSwitch.dismissed) return;
+      return;
+    }
+    await flushSequenceState();
+    const nextSeq = seqFromInfo(info);
+    const resolved = await resolveSeqCaptionsFromBackend(nextSeq);
+    S.pendingSwitch = { seq: nextSeq, resolved, dismissed: false };
+    renderSeqBanner();
+  } catch (_) {
+    // Silent — never disrupt active work on transient CEP errors
+  } finally {
+    seqCheckInFlight = false;
+  }
+}
+
+function scheduleSequenceCheck() {
+  clearTimeout(seqCheckTimer);
+  seqCheckTimer = setTimeout(() => { checkSequenceSwitch(); }, 350);
+}
+
+function initSequenceSyncEvents() {
+  if (seqEventBound) return;
+  seqEventBound = true;
+  if (inCEP()) {
+    callCM('bindSequenceEvents').catch(() => {});
+    if (typeof addCSXSEventListener === 'function') {
+      addCSXSEventListener('com.editflow.ai.activeSequenceChanged', () => {
+        scheduleSequenceCheck();
+      });
+    }
+  }
+  window.addEventListener('focus', () => { scheduleSequenceCheck(); });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) scheduleSequenceCheck();
+  });
+}
+
+function renderSeqBanner() {
+  const el = $('#cc-seq-banner');
+  if (!el) return;
+  const ps = S.pendingSwitch;
+  if (!ps || ps.dismissed || !ps.seq) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    return;
+  }
+  const r = ps.resolved || {};
+  let detail = 'No saved captions yet';
+  let ctaLabel = 'Switch Sequence';
+  if (r.found && r.summary) {
+    const sum = r.summary;
+    const mot = formatMotionSummary({ preset: sum.motion_preset, highlight: sum.motion_highlight });
+    const bits = [`${sum.word_count} words`];
+    if (sum.emphasis_count) bits.push(`${sum.emphasis_count} highlighted`);
+    if (sum.preset_name) bits.push(sum.preset_name);
+    bits.push(mot);
+    if (sum.track_name) bits.push(`on ${sum.track_name}`);
+    detail = `Found captions: ${bits.join(' · ')}`;
+    ctaLabel = 'Load Captions';
+  } else if (Array.isArray(r.legacy_overlays) && r.legacy_overlays.length) {
+    detail = `Earlier EditFlow clip on ${r.legacy_overlays[0].track_name} (pre-sync — re-transcribe once to save editable state)`;
+  }
+  el.classList.remove('hidden');
+  el.innerHTML = `
+    <div class="cc-seq-banner-text">
+      <strong>Switched to “${esc(ps.seq.name)}”</strong>
+      <span>${esc(detail)}</span>
+    </div>
+    <div class="cc-seq-banner-actions">
+      <button class="cc-btn cc-small cc-primary" data-act="confirm-seq-switch">${ctaLabel}</button>
+      <button class="cc-btn cc-small" data-act="dismiss-seq-switch" title="Stay on current sequence captions">Keep Current</button>
+    </div>`;
 }
 
 function renderSeqChip() {
@@ -587,6 +999,7 @@ function renderShell() {
       <button class="cc-icon-btn" data-act="refresh-seq" title="Re-read the active sequence">${icon('refresh')}</button>
       <button class="cc-icon-btn" data-act="close" title="Close captions">${icon('close')}</button>
     </div>
+    <div class="cc-seq-banner hidden" id="cc-seq-banner" role="status"></div>
     <div class="cc-stage" id="cc-stage">
       <div class="cc-canvas-wrap" id="cc-canvas-wrap"><canvas id="cc-canvas"></canvas><span class="cc-preview-sample hidden" id="cc-preview-sample">Style sample</span></div>
     </div>
@@ -1393,6 +1806,15 @@ function tabTranscript() {
       ${emojiSuggestions.length > 0 ? `<button class="cc-btn cc-small" data-act="apply-all-emojis" title="Apply ${emojiSuggestions.length} keyword emojis">Apply Emojis (${emojiSuggestions.length})</button>` : ''}
     </div>` : '';
 
+  const overlayBar = (S.resolvedOverlays && S.resolvedOverlays.length > 1) ? `
+    <div class="cc-cutbar">
+      <span class="cc-cutbar-label">Timeline Clips:</span>
+      ${S.resolvedOverlays.map((ov, idx) => {
+        const active = S.activeOverlayPath && ov.path && S.activeOverlayPath.toLowerCase() === ov.path.toLowerCase();
+        return `<button class="cc-btn cc-small${active ? ' cc-on' : ''}" data-act="load-overlay" data-path="${esc(ov.path)}" title="${esc(ov.name)} (${ov.word_count} words)">${esc(ov.track_name)} · ${fmtTime(ov.start)}–${fmtTime(ov.end)}</button>`;
+      }).join('')}
+    </div>` : '';
+
   return `
     <div class="cc-txbar">
       <button class="cc-icon-btn" data-act="undo" title="Undo (Ctrl+Z)" ${S.history.length ? '' : 'disabled'}>${icon('undo')}</button>
@@ -1402,6 +1824,8 @@ function tabTranscript() {
       <button class="cc-btn cc-small" data-act="source-toggle">${S.showSource ? 'Done' : 'Re-transcribe…'}</button>
       <button class="cc-btn cc-small" data-act="clear-tx" title="Clear current transcript and start fresh">Clear</button>
     </div>
+    ${overlayBar}
+    ${renderAiPolishBar()}
     ${cutBar}
     ${S.showSource ? `<div class="cc-sec">${sourceCard()}</div>` : ''}
     ${S.findOpen ? `<div class="cc-find">
@@ -1493,7 +1917,7 @@ function snapshot() {
 }
 function wordsChanged() {
   saveWords();
-  rebuildScene();
+  rebuildScene({ preserveTime: true });
   const list = $('#cc-words-list');
   const scroll = list ? list.scrollTop : 0;
   if (S.tab === 'transcript') renderTranscriptList();
@@ -1784,6 +2208,235 @@ function parsePasted(raw) {
   return raw.split(/\s+/).filter(Boolean).map((t, i) => ({ text: t, start: i / 2.6, end: (i + 0.9) / 2.6 }));
 }
 
+/* ── AI Polish (Ollama Cloud / Local: Proofread + Auto-Highlight) ── */
+
+function loadCaptionAiStatus(refresh = false) {
+  if (aiStatusRequest && !refresh) return aiStatusRequest;
+  aiStatusRequest = (async () => {
+    try {
+      const data = await apiGet('/api/captions/ai/status' + (refresh ? '?refresh=true' : ''), { timeoutMs: 6000 });
+      if (data && typeof data === 'object') {
+        S.aiStatus = data;
+        if (typeof data.glossary === 'string' && !S.aiGlossary) {
+          S.aiGlossary = data.glossary;
+        }
+        if (S.settings && S.settings.ai && !S.settings.ai.model && data.default_model) {
+          S.settings.ai.model = data.default_model;
+          saveSettingsSoon();
+        }
+        if (S.tab === 'transcript' && S.aiOptionsOpen) renderBody();
+      }
+      return data;
+    } catch (_) {
+      return null;
+    } finally {
+      aiStatusRequest = null;
+    }
+  })();
+  return aiStatusRequest;
+}
+
+function saveGlossarySoon(val) {
+  S.aiGlossary = String(val || '');
+  clearTimeout(glossarySaveTimer);
+  glossarySaveTimer = setTimeout(() => {
+    if (typeof apiPut === 'function') {
+      apiPut('/api/captions/ai/glossary', { terms: S.aiGlossary, scope: 'global' }, { timeoutMs: 5000 }).catch(() => {});
+    }
+  }, 500);
+}
+
+async function runAiFixText({ quietBusy = false } = {}) {
+  if (!S.words.length) { setStatus('No words to fix yet.', 'info'); return null; }
+  if (S.busy && !quietBusy) return null;
+  const ai = Object.assign({}, DEFAULTS.ai, (S.settings && S.settings.ai) || {});
+  const lang = (S.settings && S.settings.transcribe && S.settings.transcribe.language) || 'en';
+  if (!quietBusy) {
+    setBusy({ kind: 'ai-fix', label: `AI fixing capitalization & punctuation (${ai.model || 'Ollama'})…`, progress: null });
+  }
+  try {
+    const res = await apiPost('/api/captions/correct', {
+      words: S.words,
+      language: lang,
+      vocab: S.aiGlossary || '',
+      context: S.seq && S.seq.name ? `Video sequence: ${S.seq.name}` : '',
+      model: ai.model || null,
+      fix_capitalization: ai.fixCapitalization !== false,
+      fix_punctuation: ai.fixPunctuation !== false,
+      fix_spelling: ai.fixSpelling !== false,
+      use_glossary: true,
+      use_llm: true,
+    }, { timeoutMs: 180000 });
+
+    const updated = Array.isArray(res && res.words) ? res.words : null;
+    const applied = Number(res && res.applied) || 0;
+    const failures = Array.isArray(res && res.failures) ? res.failures : [];
+
+    if (updated && updated.length === S.words.length && applied > 0) {
+      snapshot();
+      for (let i = 0; i < S.words.length; i++) {
+        const nextText = String(updated[i].text != null ? updated[i].text : (updated[i].word != null ? updated[i].word : S.words[i].text));
+        S.words[i].text = nextText;
+      }
+      wordsChanged();
+    }
+
+    if (failures.length && applied === 0) {
+      setStatus(`AI fix could not reach Ollama: ${formatUserError(failures[0])}`, 'error');
+      return res;
+    }
+
+    const sampleChanges = (res.changes || []).slice(0, 4).map((c) => `${c.from}→${c.to}`).join(', ');
+    const modelTag = res.model ? ` via ${res.model}` : '';
+    const warnNote = failures.length ? ` (Ollama warning: ${formatUserError(failures[0])})` : '';
+    if (!quietBusy) {
+      setStatus(
+        applied > 0
+          ? `AI fixed ${applied} word${applied === 1 ? '' : 's'}${sampleChanges ? ` (${sampleChanges}${applied > 4 ? '…' : ''})` : ''}${modelTag} · Ctrl+Z to undo.${warnNote}`
+          : `Transcript already looks clean${modelTag}.${warnNote}`,
+        applied > 0 ? 'ok' : 'info'
+      );
+    }
+    return res;
+  } catch (err) {
+    if (!quietBusy) setStatus('AI text fix failed: ' + formatUserError(err), 'error');
+    throw err;
+  } finally {
+    if (!quietBusy) setBusy(null);
+  }
+}
+
+async function runAiAutoHighlight({ quietBusy = false } = {}) {
+  if (!S.words.length) { setStatus('No words to highlight yet.', 'info'); return null; }
+  if (S.busy && !quietBusy) return null;
+  const ai = Object.assign({}, DEFAULTS.ai, (S.settings && S.settings.ai) || {});
+  const lang = (S.settings && S.settings.transcribe && S.settings.transcribe.language) || 'en';
+  const maxWords = (S.settings && S.settings.grouping && S.settings.grouping.maxWords) || 4;
+  if (!quietBusy) {
+    setBusy({ kind: 'ai-hl', label: `AI picking key words to highlight (${ai.intensity || 'balanced'})…`, progress: null });
+  }
+  try {
+    const res = await apiPost('/api/captions/auto-highlight', {
+      words: S.words,
+      intensity: ai.intensity || 'balanced',
+      mode: ai.highlightMode || 'replace',
+      max_words_per_caption: maxWords,
+      language: lang,
+      vocab: S.aiGlossary || '',
+      context: S.seq && S.seq.name ? `Video sequence: ${S.seq.name}` : '',
+      model: ai.model || null,
+    }, { timeoutMs: 180000 });
+
+    const indices = new Set(Array.isArray(res && res.indices) ? res.indices : []);
+    snapshot();
+    for (let i = 0; i < S.words.length; i++) {
+      if (indices.has(i)) S.words[i].emphasis = true;
+      else delete S.words[i].emphasis;
+    }
+    wordsChanged();
+
+    const count = indices.size;
+    const modelTag = res && res.model ? ` via ${res.model}` : '';
+    if (!quietBusy) {
+      setStatus(`AI highlighted ${count} key word${count === 1 ? '' : 's'} (${ai.intensity || 'balanced'})${modelTag} · Ctrl+Z to undo.`, 'ok');
+    }
+    return res;
+  } catch (err) {
+    if (!quietBusy) setStatus('AI auto-highlight failed: ' + formatUserError(err), 'error');
+    throw err;
+  } finally {
+    if (!quietBusy) setBusy(null);
+  }
+}
+
+async function runAiFixAndHighlight() {
+  if (!S.words.length || S.busy) return;
+  const ai = Object.assign({}, DEFAULTS.ai, (S.settings && S.settings.ai) || {});
+  setBusy({ kind: 'ai-both', label: `AI polishing text + highlighting (${ai.model || 'Ollama'})…`, progress: null });
+  try {
+    const fixRes = await runAiFixText({ quietBusy: true });
+    let hlRes = null;
+    try {
+      hlRes = await runAiAutoHighlight({ quietBusy: true });
+    } catch (hlErr) {
+      const fixed = Number(fixRes && fixRes.applied) || 0;
+      setStatus(
+        fixed > 0
+          ? `Fixed ${fixed} words, but auto-highlight failed: ${formatUserError(hlErr)}`
+          : `AI polish failed: ${formatUserError(hlErr)}`,
+        'error'
+      );
+      return;
+    }
+    const fixed = Number(fixRes && fixRes.applied) || 0;
+    const highlighted = Array.isArray(hlRes && hlRes.indices) ? hlRes.indices.length : 0;
+    const modelTag = (hlRes && hlRes.model) || (fixRes && fixRes.model) || ai.model || 'Ollama';
+    setStatus(`AI fixed ${fixed} word${fixed === 1 ? '' : 's'} & highlighted ${highlighted} key word${highlighted === 1 ? '' : 's'} via ${modelTag} · Ctrl+Z to undo.`, 'ok');
+  } catch (err) {
+    setStatus('AI polish failed: ' + formatUserError(err), 'error');
+  } finally {
+    setBusy(null);
+  }
+}
+
+function renderAiPolishBar() {
+  const ai = Object.assign({}, DEFAULTS.ai, (S.settings && S.settings.ai) || {});
+  const st = S.aiStatus;
+  const reachable = !!(st && st.reachable);
+  const statusDot = st
+    ? (reachable
+      ? `<span class="cc-ai-pill cc-ai-ok" title="Ollama connected at ${esc(st.base_url || 'localhost:11434')}">● Ollama</span>`
+      : `<span class="cc-ai-pill cc-ai-warn" title="${esc(st.error || 'Start Ollama to enable AI models')}">○ Ollama offline</span>`)
+    : '';
+  const models = (st && Array.isArray(st.models) && st.models.length)
+    ? st.models
+    : [
+      { id: 'deepseek-v4.1-flash:cloud', label: 'DeepSeek V4.1 Flash (Cloud · Fast & Accurate)' },
+      { id: 'glm-5.3-flash:cloud', label: 'GLM 5.3 Flash (Cloud · Multilingual)' },
+      { id: 'minimax-m3.1-flash:cloud', label: 'MiniMax M3.1 Flash (Cloud · Fast)' },
+      { id: 'gemma4:31b:cloud', label: 'Gemma 4 31B (Cloud · Strong Language)' },
+      { id: 'gpt-oss:20b-cloud', label: 'GPT-OSS 20B (Cloud · Structured JSON)' },
+    ];
+  const curModel = ai.model || (st && st.default_model) || 'deepseek-v4.1-flash:cloud';
+  const hasCur = models.some((m) => m.id === curModel);
+  const modelOpts = (hasCur ? models : [{ id: curModel, label: curModel }].concat(models))
+    .map((m) => `<option value="${esc(m.id)}"${m.id === curModel ? ' selected' : ''}>${esc(m.label || m.id)}</option>`)
+    .join('');
+
+  return `
+    <div class="cc-aibar">
+      <div class="cc-aibar-row">
+        <span class="cc-cutbar-label">AI (Ollama):</span>
+        <button class="cc-btn cc-small" data-act="ai-fix" ${S.busy ? 'disabled' : ''} title="Fix proper nouns (e.g. Jamia Masjid, Chicago), capitalization & punctuation while keeping exact word timing">Fix Text</button>
+        <button class="cc-btn cc-small" data-act="ai-highlight" ${S.busy ? 'disabled' : ''} title="Automatically emphasize key words for social reels">Auto-Highlight</button>
+        <button class="cc-btn cc-small cc-primary" data-act="ai-polish" ${S.busy ? 'disabled' : ''} title="Run Fix Text + Auto-Highlight in one click">Fix + Highlight</button>
+        <button class="cc-btn cc-small${S.aiOptionsOpen ? ' cc-on' : ''}" data-act="ai-options-toggle" title="Choose Ollama Cloud model, intensity & brand vocabulary">${S.aiOptionsOpen ? 'Options ▴' : 'Options ▾'}</button>
+        ${statusDot}
+      </div>
+      <div class="cc-ai-drawer${S.aiOptionsOpen ? '' : ' hidden'}" id="cc-ai-drawer">
+        <div class="cc-ctl">
+          <label class="cc-lbl">Ollama Model</label>
+          <div style="display:flex;gap:4px;align-items:center">
+            <select class="cc-select" data-bind="ai.model" data-kind="text" style="flex:1">${modelOpts}</select>
+            <button class="cc-icon-btn" data-act="ai-refresh-models" title="Refresh live Ollama & Cloud models">${icon('refresh')}</button>
+          </div>
+        </div>
+        ${ctlSeg('ai.intensity', 'Highlight amount', [['subtle', 'Subtle'], ['balanced', 'Balanced'], ['punchy', 'Punchy']])}
+        ${ctlSeg('ai.highlightMode', 'Existing highlights', [['replace', 'Replace'], ['merge', 'Keep & add']])}
+        <div class="cc-ai-checks">
+          ${ctlToggle('ai.fixCapitalization', 'Capitalization & Proper Nouns', 'Jamia Masjid, Chicago, sentence starts, I')}
+          ${ctlToggle('ai.fixPunctuation', 'Punctuation (. , ? !)', 'Commas, periods, questions, apostrophes')}
+          ${ctlToggle('ai.fixSpelling', 'Fix STT Mishearings', 'Context & glossary-guided word fixes')}
+        </div>
+        <div style="margin-top:6px">
+          <label class="cc-lbl" style="display:block;margin-bottom:3px">Proper Nouns / Brand Glossary (auto-saved, works offline too)</label>
+          <textarea class="cc-text cc-ai-glossary" id="cc-ai-glossary" placeholder="Jamia Masjid, Chicago, Skokie, Rahima Aziz, Al Minhal, Sadaqah Jariyah, InshaAllah, Alhamdulillah">${esc(S.aiGlossary || '')}</textarea>
+        </div>
+        ${st && !reachable ? `<p class="cc-hint" style="color:var(--cc-warn)">Start Ollama and run <code>ollama signin</code> + <code>ollama pull ${esc(curModel)}</code> for cloud AI (0 GB local VRAM). Glossary fixes still work offline.</p>` : ''}
+      </div>
+    </div>`;
+}
+
 /* ── Style tab ────────────────────────────────────────────────── */
 
 function fontOptions() {
@@ -1808,8 +2461,9 @@ function tabStyle() {
   const ws = weightsFor(st.fontFamily);
   const allPresets = [...PRESETS, ...libraryLooks.filter((look) => look && /^user_[\w-]+$/.test(look.id))];
   const tiles = allPresets.map((p) => {
-    const tileBody = `<button class="cc-tile${S.settings.preset === p.id ? ' cc-on' : ''}" data-preset="${p.id}" title="Apply the ${esc(p.name)} look">
-      <canvas class="cc-tile-cv" data-tile="${p.id}"></canvas><span>${esc(p.name)}</span></button>`;
+    const motSummary = formatMotionSummary(p.motion);
+    const tileBody = `<button class="cc-tile${S.settings.preset === p.id ? ' cc-on' : ''}" data-preset="${p.id}" title="Apply ${esc(p.name)} (Style + ${esc(motSummary)})">
+      <canvas class="cc-tile-cv" data-tile="${p.id}"></canvas><span>${esc(p.name)}</span><small class="cc-tile-meta">${esc(motSummary)}</small></button>`;
     if (p.isUser) {
       return `<div class="cc-tile-wrap">
         ${tileBody}
@@ -1819,12 +2473,14 @@ function tabStyle() {
     return tileBody;
   }).join('');
 
+  const editableLook = activeEditableUserLook();
   const lookExtra = `
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-      <span class="cc-dim">Shared Looks · all projects${S.settings.preset === 'custom' ? ' · customised' : ''}</span>
+      <span class="cc-dim">Shared Looks · style + motion${S.settings.preset === 'custom' ? ' · customised' : ''}</span>
     </div>
     <div class="cc-look-actions">
-      <button class="cc-btn cc-small" data-act="save-user-preset">+ Save Look</button>
+      <button class="cc-btn cc-small" data-act="save-user-preset" title="Save current Style, Motion, Layout, Grouping and Timing as a new Look">+ Save Look</button>
+      ${editableLook ? `<button class="cc-btn cc-small cc-on" data-act="update-user-preset" title="Overwrite &quot;${esc(editableLook.name)}&quot; with current Style + Motion settings">Update “${esc(editableLook.name)}”</button>` : ''}
       <button class="cc-btn cc-small" data-act="backup-look">Back Up Look</button>
       <button class="cc-btn cc-small" data-act="restore-look">Restore Look</button>
     </div>`;
@@ -1966,17 +2622,18 @@ function drawPresetTiles() {
     if (p) {
       ensureFont(p.style.fontFamily, p.style.fontWeight).then(() => {
         drawTileScene(cv, p.style, p.motion, 1.15);
+        setupTileHover(cv, 'style', 1.15);
         cv._painted = key;
       });
     }
   });
 }
 
-// Motion tiles: static preview by default, animate on hover for zero background CPU load.
+// Look & Motion tiles: static preview by default, animate on hover for zero background CPU load.
 let activeHoverTile = null;
 let hoverTileRaf = 0;
 
-function setupTileHover(cv) {
+function setupTileHover(cv, expectedTab = 'motion', restTime = 0.68) {
   const btn = cv.closest('button');
   if (!btn || btn._hasHoverAnim) return;
   btn._hasHoverAnim = true;
@@ -1986,7 +2643,7 @@ function setupTileHover(cv) {
     if (hoverTileRaf) cancelAnimationFrame(hoverTileRaf);
     const t0 = performance.now();
     const loop = (now) => {
-      if (activeHoverTile !== cv || S.tab !== 'motion' || document.hidden) {
+      if (activeHoverTile !== cv || S.tab !== expectedTab || document.hidden) {
         hoverTileRaf = 0;
         return;
       }
@@ -2004,7 +2661,7 @@ function setupTileHover(cv) {
         cancelAnimationFrame(hoverTileRaf);
         hoverTileRaf = 0;
       }
-      paintTile(cv, 0.68);
+      paintTile(cv, restTime);
     }
   });
 }
@@ -2034,12 +2691,21 @@ function tabMotion() {
   const tiles = MOTIONS.map(([id, name, hint]) => `<button class="cc-tile${m.preset === id ? ' cc-on' : ''}" data-motion="${id}" title="${esc(hint)}">
       <canvas class="cc-tile-cv" data-mtile="${id}"></canvas><span>${name}</span></button>`).join('');
   const hasSpeed = m.preset !== 'none' && m.preset !== 'karaoke' && m.preset !== 'typewriter';
+  const hasDist = ['fade_up', 'slide_up'].indexOf(m.preset) !== -1;
+  const hasIntensity = ['pop', 'bounce'].indexOf(m.preset) !== -1;
+  const hasEasing = ['fade_up', 'slide_up', 'fade'].indexOf(m.preset) !== -1;
+  const hasSpokenDim = !M.WORD_LEVEL[m.preset];
+  const editableLook = activeEditableUserLook();
+  const motionLookBar = `<div class="cc-look-actions" style="margin-bottom:6px">
+    <button class="cc-btn cc-small" data-act="save-user-preset" title="Save Style + Motion settings as a new Shared Look">+ Save Look (Style + Motion)</button>
+    ${editableLook ? `<button class="cc-btn cc-small cc-on" data-act="update-user-preset" title="Save updated Motion + Style settings into &quot;${esc(editableLook.name)}&quot;">Update “${esc(editableLook.name)}”</button>` : ''}
+  </div>`;
   return `
-    ${section('Animation', `<div class="cc-tiles">${tiles}</div>
-      ${hasSpeed ? ctlNum('motion.duration', 'Speed', 0.08, 1, 0.01, 's') : ''}
-      ${['fade_up', 'slide_up'].indexOf(m.preset) !== -1 ? ctlNum('motion.distance', 'Travel', 0, 1.5, 0.01, 'em') : ''}
-      ${['pop', 'bounce'].indexOf(m.preset) !== -1 ? ctlNum('motion.intensity', 'Strength', 0.2, 2, 0.05, '×') : ''}
-      ${['fade_up', 'slide_up', 'fade'].indexOf(m.preset) !== -1 ? ctlSelect('motion.easing', 'Easing', [['expo_out', 'Snappy (expo out)'], ['back_out', 'Overshoot (back out)'], ['ease_out', 'Smooth (ease out)'], ['ease_in_out', 'Ease in-out'], ['linear', 'Linear']]) : ''}`)}
+    ${section('Animation', `${motionLookBar}<div class="cc-tiles">${tiles}</div>
+      <div class="cc-mot-speed-sub${hasSpeed ? '' : ' hidden'}">${ctlNum('motion.duration', 'Speed', 0.08, 1, 0.01, 's')}</div>
+      <div class="cc-mot-dist-sub${hasDist ? '' : ' hidden'}">${ctlNum('motion.distance', 'Travel', 0, 1.5, 0.01, 'em')}</div>
+      <div class="cc-mot-int-sub${hasIntensity ? '' : ' hidden'}">${ctlNum('motion.intensity', 'Strength', 0.2, 2, 0.05, '×')}</div>
+      <div class="cc-mot-ease-sub${hasEasing ? '' : ' hidden'}">${ctlSelect('motion.easing', 'Easing', [['expo_out', 'Snappy (expo out)'], ['back_out', 'Overshoot (back out)'], ['ease_out', 'Smooth (ease out)'], ['ease_in_out', 'Ease in-out'], ['linear', 'Linear']])}</div>`)}
     ${section('Active word', `${ctlSeg('motion.highlight', 'Highlight the word being spoken', [['none', 'Off'], ['color', 'Colour'], ['box', 'Box'], ['scale', 'Grow']])}
       <div class="cc-hl-box-sub cc-sub-ctls${m.highlight === 'box' ? '' : ' hidden'}">
         <div class="cc-swatches">${ctlColor('style.hlBoxColor', 'Box colour')}</div>
@@ -2047,7 +2713,7 @@ function tabMotion() {
       <div class="cc-hl-color-sub cc-sub-ctls${M.highlightMode(m) === 'color' ? '' : ' hidden'}">
         <div class="cc-swatches">${ctlColor('style.activeColor', 'Active colour')}</div>
       </div>
-      ${M.WORD_LEVEL[m.preset] ? '' : ctlToggle('motion.spokenDim', 'Dim words not spoken yet', 'Karaoke-style fill')}`)}
+      <div class="cc-mot-dim-sub${hasSpokenDim ? '' : ' hidden'}">${ctlToggle('motion.spokenDim', 'Dim words not spoken yet', 'Karaoke-style fill')}</div>`)}
     ${section('Caption breaks', `
       ${ctlNum('grouping.maxWords', 'Words per caption', 1, 10, 1, '')}
       ${ctlNum('grouping.splitGap', 'New caption after a pause of', 0.15, 2, 0.05, 's')}
@@ -2203,13 +2869,13 @@ async function exportCaptions() {
   const eff = effSettings();
   // Determine tStart and duration based on In/Out scope or sequence timeline
   let tStart = 0;
-  if (S.scope === 'inout' && S.seq && S.seq.hasInOut) {
+  if (S.transcribeScope === 'inout' && S.seq && S.seq.hasInOut) {
     tStart = Math.max(0, Number(S.seq.inPoint) || 0);
   } else if (S.audioRangeIn > 0) {
     tStart = S.audioRangeIn;
   }
   let duration = scene.duration - tStart;
-  if (S.scope === 'inout' && S.seq && S.seq.hasInOut && S.seq.outPoint > tStart) {
+  if (S.transcribeScope === 'inout' && S.seq && S.seq.hasInOut && S.seq.outPoint > tStart) {
     duration = Math.max(0.1, S.seq.outPoint - tStart);
   } else {
     duration = Math.max(0.1, duration);
@@ -2229,6 +2895,7 @@ async function exportCaptions() {
       },
     });
     S.lastRender = res;
+    S.activeOverlayPath = res.path || '';
     if (inCEP()) {
       setBusy({ kind: 'render', label: 'Placing on the timeline…', progress: null });
       const placed = await callCM('placeOverlay', { path: res.path, start: tStart, duration: res.seconds });
@@ -2236,9 +2903,26 @@ async function exportCaptions() {
         throw new Error((placed && placed.error) || 'Failed to place caption overlay on timeline.');
       }
       res.placed = placed;
-      setStatus(`Captions are on ${placed.trackName} at ${fmtTime(tStart)} (${fmtTime(res.seconds)}).` +
+      // Persist durable render snapshot + .captions.json sidecar alongside the .mov
+      try {
+        await apiPost('/api/captions/render-snapshot', buildSequenceStatePayload({
+          overlay_path: res.path,
+          t_start: tStart,
+          duration: res.seconds,
+        }), { timeoutMs: 8000 });
+      } catch (snapErr) {
+        console.warn('[Captions] render-snapshot save failed (overlay still placed):', snapErr);
+      }
+      setStatus(`Captions are on ${placed.trackName} at ${fmtTime(tStart)} (${fmtTime(res.seconds)}) · Auto-sync saved.` +
         (placed.removed ? ` Replaced ${placed.removed} earlier caption clip${placed.removed === 1 ? '' : 's'}.` : ''), 'ok');
     } else {
+      try {
+        await apiPost('/api/captions/render-snapshot', buildSequenceStatePayload({
+          overlay_path: res.path,
+          t_start: tStart,
+          duration: res.seconds,
+        }), { timeoutMs: 8000 });
+      } catch (_) {}
       setStatus(`Rendered ${res.frames} frames → ${res.path}`, 'ok');
     }
   } catch (e) {
@@ -2280,11 +2964,13 @@ function applyPreset(id) {
     lookGroups.forEach((group) => { S.settings[group] = deepMerge(DEFAULTS[group], p[group]); });
     const colors = S.settings.style.speakerColors;
     S.settings.style.speakerColors = Array.isArray(colors) ? [...colors] : [...STYLE_DEFAULTS.speakerColors];
+    lastAppliedUserLookId = p.id;
   } else {
     S.settings.style = Object.assign({}, S.settings.style, p.style);
     S.settings.motion = Object.assign({}, M.MOTION_DEFAULTS, p.motion);
     if (p.grouping) S.settings.grouping = Object.assign({}, S.settings.grouping, p.grouping);
     if (p.layout) S.settings.layout = Object.assign({}, S.settings.layout, p.layout);
+    if (p.timing) S.settings.timing = Object.assign({}, M.TIMING_DEFAULTS, p.timing);
   }
   const colorProps = [
     'color', 'activeColor', 'emphasisColor', 'pillColor',
@@ -2303,6 +2989,7 @@ function applyPreset(id) {
   saveSettingsSoon();
   renderBody();
   rebuildScene({ preserveTime: true }).catch((err) => reportPreviewError(err, 'Could not apply the caption look'));
+  setStatus(`Applied "${p.name}" · ${formatMotionSummary(S.settings.motion)}.`, 'info');
 }
 
 /* ── events ───────────────────────────────────────────────────── */
@@ -2360,11 +3047,25 @@ function updateSubControls(path) {
     const box = $('.cc-punct-sub');
     if (box) box.classList.toggle('hidden', st.punctuation !== 'custom');
   }
-  if (all || path === 'motion.highlight') {
+  if (all || path === 'motion.preset' || path === 'motion.highlight') {
     const boxBox = $('.cc-hl-box-sub');
     if (boxBox) boxBox.classList.toggle('hidden', m.highlight !== 'box');
     const boxColor = $('.cc-hl-color-sub');
     if (boxColor) boxColor.classList.toggle('hidden', M.highlightMode(m) !== 'color');
+  }
+  if (all || path === 'motion.preset') {
+    const preset = m.preset || 'fade_up';
+    const speedBox = $('.cc-mot-speed-sub');
+    if (speedBox) speedBox.classList.toggle('hidden', preset === 'none' || preset === 'karaoke' || preset === 'typewriter');
+    const distBox = $('.cc-mot-dist-sub');
+    if (distBox) distBox.classList.toggle('hidden', preset !== 'fade_up' && preset !== 'slide_up');
+    const intBox = $('.cc-mot-int-sub');
+    if (intBox) intBox.classList.toggle('hidden', preset !== 'pop' && preset !== 'bounce');
+    const easeBox = $('.cc-mot-ease-sub');
+    if (easeBox) easeBox.classList.toggle('hidden', preset !== 'fade_up' && preset !== 'slide_up' && preset !== 'fade');
+    const dimBox = $('.cc-mot-dim-sub');
+    if (dimBox) dimBox.classList.toggle('hidden', !!M.WORD_LEVEL[preset]);
+    $$('[data-motion]').forEach((btn) => btn.classList.toggle('cc-on', btn.dataset.motion === preset));
   }
   if (all || path === 'timing.exit') {
     const box = $('.cc-exit-fade-sub');
@@ -2381,8 +3082,11 @@ function onSetting(path) {
     }
   }
   if (/^(style|motion)\./.test(path) && path !== 'style.fontSize') {
+    if (S.settings.preset && /^user_/.test(S.settings.preset)) {
+      lastAppliedUserLookId = S.settings.preset;
+    }
     S.settings.preset = 'custom';
-    $$('.cc-tile').forEach((btn) => btn.classList.remove('cc-on'));
+    $$('.cc-tile[data-preset]').forEach((btn) => btn.classList.remove('cc-on'));
   }
   if (path === 'layout.align' && S.settings.layout.align === 'center') {
     S.settings.layout.posX = 50;
@@ -2478,13 +3182,14 @@ function commitHexInput(el) {
   if (!path) return;
   const norm = normalizeHex(el.value, null);
   if (norm) {
+    const wasRaw = el.value !== norm;
     el.value = norm;
     syncColorControls(path, norm, el);
     const changed = getPath(S.settings, path) !== norm;
-    setPath(S.settings, path, norm);
     if (changed) {
+      setPath(S.settings, path, norm);
       onSetting(path);
-    } else {
+    } else if (wasRaw) {
       saveSettingsSoon();
     }
   } else {
@@ -2499,6 +3204,19 @@ function commitPendingHexInputs() {
 }
 
 function bindEvents() {
+  // Chromium 88 (CEP 11) focus-scroll guard: prevent any focused toggle/input
+  // inside .cc-body from scrolling outer overflow:hidden containers and pushing
+  // the preview stage (.cc-stage) off the top of the panel.
+  const lockOuterScroll = (el) => {
+    if (!el || !el.addEventListener) return;
+    el.addEventListener('scroll', () => {
+      if (el.scrollTop !== 0) el.scrollTop = 0;
+      if (el.scrollLeft !== 0) el.scrollLeft = 0;
+    }, { passive: true });
+  };
+  lockOuterScroll(root);
+  lockOuterScroll(document.getElementById('app-main'));
+
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       setPlaying(false);
@@ -2555,6 +3273,7 @@ function bindEvents() {
       return;
     }
     if (el.id === 'cc-scrub') { setPlaying(false); seek(parseFloat(el.value) || 0); return; }
+    if (el.id === 'cc-ai-glossary') { saveGlossarySoon(el.value); return; }
     if (el.dataset && el.dataset.chapterField === 'title') {
       const idx = Number(el.dataset.idx);
       if (S.chapters && S.chapters[idx]) {
@@ -2600,7 +3319,8 @@ function bindEvents() {
       S.tab = tab.dataset.tab;
       S.editing = -1;
       if (S.tab === 'transcript' && inCEP()) {
-        refreshSequence(false).then(() => renderBody()).catch(() => renderBody());
+        renderBody();
+        checkSequenceSwitch();
         return;
       }
       renderBody();
@@ -2829,11 +3549,57 @@ function onAction(act, el) {
       break;
     }
     case 'refresh-seq':
-      refreshSequence(false).then(() => {
+      refreshSequence(false, { forceHydrate: true }).then(() => {
         renderBody();
-        setStatus(inCEP() ? 'Timeline markers refreshed.' : 'Preview mode — not connected to Premiere.', 'ok');
+        if (!S.syncNote) {
+          setStatus(inCEP() ? 'Sequence refreshed.' : 'Preview mode — not connected to Premiere.', 'ok');
+        }
       }).catch((e) => {
         setStatus('Could not read sequence: ' + formatUserError(e), 'error');
+      });
+      break;
+    case 'confirm-seq-switch':
+      if (S.pendingSwitch && S.pendingSwitch.seq) {
+        adoptSequence(S.pendingSwitch.seq, S.pendingSwitch.resolved).catch((e) => {
+          setStatus('Could not load sequence captions: ' + formatUserError(e), 'error');
+        });
+      }
+      break;
+    case 'dismiss-seq-switch':
+      if (S.pendingSwitch) {
+        S.pendingSwitch.dismissed = true;
+        renderSeqBanner();
+      }
+      break;
+    case 'load-overlay':
+      if (el && el.dataset.path) {
+        switchToOverlaySegment(el.dataset.path).catch((e) => {
+          setStatus('Could not load overlay clip captions: ' + formatUserError(e), 'error');
+        });
+      }
+      break;
+    case 'ai-fix': runAiFixText(); break;
+    case 'ai-highlight': runAiAutoHighlight(); break;
+    case 'ai-polish': runAiFixAndHighlight(); break;
+    case 'ai-options-toggle': {
+      S.aiOptionsOpen = !S.aiOptionsOpen;
+      const drawer = $('#cc-ai-drawer');
+      if (drawer) {
+        drawer.classList.toggle('hidden', !S.aiOptionsOpen);
+        if (el) {
+          el.classList.toggle('cc-on', S.aiOptionsOpen);
+          el.textContent = S.aiOptionsOpen ? 'Options ▴' : 'Options ▾';
+        }
+      } else {
+        renderBody();
+      }
+      if (S.aiOptionsOpen && !S.aiStatus) loadCaptionAiStatus(false);
+      break;
+    }
+    case 'ai-refresh-models':
+      loadCaptionAiStatus(true).then((st) => {
+        if (S.tab === 'transcript') renderBody();
+        setStatus(st && st.reachable ? `Refreshed Ollama models (${(st.models || []).length} available).` : 'Ollama daemon not running locally (cloud catalog refreshed).', 'info');
       });
       break;
     case 'center-x':
@@ -2938,6 +3704,7 @@ function onAction(act, el) {
       break;
     }
     case 'save-user-preset': saveLook(); break;
+    case 'update-user-preset': updateSavedLook(); break;
     case 'backup-look': backUpLook(); break;
     case 'restore-look': $('#cc-look-file').click(); break;
     case 'del-preset': deleteLook(el?.dataset.id); break;

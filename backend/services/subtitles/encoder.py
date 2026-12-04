@@ -73,7 +73,8 @@ CODECS = ("prores", "animation")
 
 
 def build_command(ffmpeg: str, width: int, height: int, band_y: int, band_h: int,
-                  fps_num: int, fps_den: int, out_path: Path, codec: str = "prores") -> list[str]:
+                  fps_num: int, fps_den: int, out_path: Path, codec: str = "prores",
+                  comment: str | None = None) -> list[str]:
     """ffmpeg argv: raw RGBA band on stdin → padded full-frame overlay.
 
     prores    — ProRes 4444 + alpha, BT.709 tagged (default: smallest files,
@@ -87,14 +88,16 @@ def build_command(ffmpeg: str, width: int, height: int, band_y: int, band_h: int
         "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{width}x{band_h}",
         "-framerate", f"{fps_num}/{fps_den}", "-i", "pipe:0",
     ]
+    meta = ["-metadata", f"comment={comment}"] if comment else []
     pad = f"pad={width}:{height}:0:{band_y}:color=black@0"
     if codec == "animation":
-        return head + ["-vf", pad + ",format=argb", "-c:v", "qtrle", "-g", "1", str(out_path)]
+        return head + ["-vf", pad + ",format=argb", "-c:v", "qtrle", "-g", "1", *meta, str(out_path)]
     return head + [
         "-vf", pad + ",scale=out_color_matrix=bt709:out_range=tv,format=yuva444p10le",
         "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le",
         "-alpha_bits", "16", "-vendor", "apl0",
         "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+        *meta,
         str(out_path),
     ]
 
@@ -117,7 +120,7 @@ def _reap_stale() -> None:
 
 
 def start(ffmpeg: str, out_path: Path, width: int, height: int, band_y: int, band_h: int,
-          fps_num: int, fps_den: int, codec: str = "prores") -> EncodeJob:
+          fps_num: int, fps_den: int, codec: str = "prores", comment: str | None = None) -> EncodeJob:
     if not (16 <= width <= 8192 and 16 <= height <= 8192):
         raise ValueError(f"bad frame size {width}x{height}")
     if not (0 <= band_y and 2 <= band_h and band_y + band_h <= height):
@@ -137,7 +140,7 @@ def start(ffmpeg: str, out_path: Path, width: int, height: int, band_y: int, ban
             raise RuntimeError("Too many caption renders running — cancel one first.")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     check_and_prune_disk_space(out_path.parent, min_mb=250, auto_prune=False)
-    cmd = build_command(ffmpeg, width, height, band_y, band_h, fps_num, fps_den, out_path, codec)
+    cmd = build_command(ffmpeg, width, height, band_y, band_h, fps_num, fps_den, out_path, codec, comment=comment)
     proc = popen_silent(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, bufsize=0)
     job = EncodeJob(id=uuid.uuid4().hex[:12], path=out_path, width=width, height=height,

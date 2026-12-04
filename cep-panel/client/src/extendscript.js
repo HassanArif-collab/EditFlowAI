@@ -173,6 +173,31 @@ async function reloadExtensionRoot() {
   return true;
 }
 
+function addCSXSEventListener(eventType, callback) {
+  try {
+    if (!_csInterface && typeof CSInterface !== 'undefined') {
+      _csInterface = new CSInterface(); // eslint-disable-line no-undef
+    }
+    if (_csInterface && typeof _csInterface.addEventListener === 'function') {
+      _csInterface.addEventListener(eventType, callback);
+      return true;
+    }
+  } catch (e) {
+    console.warn('[extendscript] addCSXSEventListener failed:', e);
+  }
+  return false;
+}
+
+function removeCSXSEventListener(eventType, callback) {
+  try {
+    if (_csInterface && typeof _csInterface.removeEventListener === 'function') {
+      _csInterface.removeEventListener(eventType, callback);
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
 export {
   initExtendScript,
   reloadExtensionRoot,
@@ -181,4 +206,6 @@ export {
   scanProjectMedia,
   importCaptionsFromSRT,
   isExtendScriptAvailable,
+  addCSXSEventListener,
+  removeCSXSEventListener,
 };
