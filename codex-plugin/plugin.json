@@ -1,8 +1,8 @@
 {
   "name": "editflow",
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-  "description": "Brand-aware video scripting and EditFlow production workflows.",
-  "version": "1.0.0",
+  "description": "Brand-aware Paid Social Ad & Campaign Story scripting, transcription, and EditFlow production workflows.",
+  "version": "1.1.0",
   "extensions": {
     "com.openai": {
       "interface": {

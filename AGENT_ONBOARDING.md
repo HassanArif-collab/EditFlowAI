@@ -28,7 +28,7 @@ External agents only need to be aware of two focused Markdown files in the `skil
 
 | Skill | Path | Primary Purpose |
 | :--- | :--- | :--- |
-| **`brand-script-formulation`** | [`skills/brand-script-formulation/SKILL.md`](file:///D:/AI_VIDEO_AUTOMATION/EditFlowAI/skills/brand-script-formulation/SKILL.md) | **Creative Writing & Transcription**: Ingests raw interview footage, audits transcripts, enforces word-level timing precision, and formulates 3 distinct, non-overlapping video scripts (Proof-Driven, Urgency/Timeline, Direct Hook) using the established cut-list format. |
+| **`brand-script-formulation`** | [`skills/brand-script-formulation/SKILL.md`](file:///D:/AI_VIDEO_AUTOMATION/EditFlowAI/skills/brand-script-formulation/SKILL.md) | **Creative Writing, Paid Ads & Transcription**: Ingests raw interview footage, audits word-level transcripts, and writes Paid Social / Meta Ads (BOFU, MOFU, TOFU, Recurring + Meta Ads copy + 3-slot bottom banners) or Campaign Story Archetypes using the exact EditFlow cut-list format. |
 | **`editflow-controller`** | [`skills/editflow-controller/SKILL.md`](file:///D:/AI_VIDEO_AUTOMATION/EditFlowAI/skills/editflow-controller/SKILL.md) | **Timeline Assembly & Premiere Control**: Searches semantic B-roll visual roles, manages dated project folders, compiles `.editflow.json` sidecar packages, validates EDL operations, and executes atomic single-batch assemblies onto the Premiere Pro timeline. |
 
 ---

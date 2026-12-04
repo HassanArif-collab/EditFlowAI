@@ -195,7 +195,7 @@ function fillRound(ctx, x, y, w, h, radiusK, color, alpha) {
 
 /* ── text ── */
 
-function drawText(ctx, text, x, y, color, st, devScale, asc, desc) {
+function drawText(ctx, text, x, y, color, st, devScale, asc, desc, throwOnError) {
   const safeColor = sanitizeColor(color, '#ffffff');
   const stroke = (Number(st.strokeWidth) || 0) > 0;
   if (st.shadow && (Number(st.shadowOpacity) || 0) > 0) {
@@ -245,7 +245,7 @@ function drawText(ctx, text, x, y, color, st, devScale, asc, desc) {
   }
   try {
     ctx.fillText(text, x, y);
-  } catch (_) {}
+  } catch (err) { if (throwOnError) throw err; }
   ctx.shadowColor = 'transparent';
 }
 
@@ -276,21 +276,23 @@ export function drawFrame(ctx, scene, settings, t, opts) {
     ctx.textAlign = 'left';
     for (const c of caps) {
       try {
-        drawCaption(ctx, c, scene, st, motion, lay, t, sc);
+        drawCaption(ctx, c, scene, st, motion, lay, t, sc, o.throwOnError);
       } catch (capErr) {
+        if (o.throwOnError) throw capErr;
         console.warn('[Captions] drawCaption render error:', capErr);
       }
     }
     ctx.restore();
     return caps.length;
   } catch (err) {
+    if (o.throwOnError) throw err;
     console.error('[Captions] drawFrame top-level error:', err);
     try { ctx.restore(); } catch (_) {}
     return 0;
   }
 }
 
-function drawCaption(ctx, c, scene, st, motion, lay, t, sc) {
+function drawCaption(ctx, c, scene, st, motion, lay, t, sc, throwOnError) {
   const fs = scene.fontSize;
   const mode = highlightMode(motion);
   const asc = c.ascent, desc = c.descent;
@@ -398,7 +400,7 @@ function drawCaption(ctx, c, scene, st, motion, lay, t, sc) {
         ctx.fillText(w.emoji, 0, -(asc + desc) / 2 - 4);
         ctx.restore();
       }
-      drawText(ctx, text, -w.w / 2, (asc - desc) / 2, color, st, devScale * scale, asc, desc);
+      drawText(ctx, text, -w.w / 2, (asc - desc) / 2, color, st, devScale * scale, asc, desc, throwOnError);
       ctx.restore();
     }
   }

@@ -9,6 +9,8 @@ import shutil
 
 REPO = Path(__file__).resolve().parent.parent
 SKILLS = ("brand-script-formulation", "editflow-controller")
+PLUGIN_RULES_SOURCE = "skills/editflow-plugin-rules.md"
+PLUGIN_RULES_TARGET = ".gemini/config/plugins/editflow/rules/AGENTS.md"
 
 
 def destinations(home: Path) -> list[tuple[Path, Path]]:
@@ -18,9 +20,15 @@ def destinations(home: Path) -> list[tuple[Path, Path]]:
         home / ".codex/skills",
         home / ".gemini/config/skills",
         home / ".gemini/config/plugins/editflow/skills",
+        home / ".config/opencode/skills",
     ]
-    return [(REPO / "skills" / name / "SKILL.md", root / name / "SKILL.md")
-            for root in roots for name in SKILLS]
+    pairs = [
+        (REPO / "skills" / name / "SKILL.md", root / name / "SKILL.md")
+        for root in roots
+        for name in SKILLS
+    ]
+    pairs.append((REPO / PLUGIN_RULES_SOURCE, home / PLUGIN_RULES_TARGET))
+    return pairs
 
 
 def preview(home: Path) -> list[dict]:

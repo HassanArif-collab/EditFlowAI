@@ -19,13 +19,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import sqlite3
 from pathlib import Path
 import subprocess
 import uuid
 from typing import Any, Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..services.subtitles.cue_builder import (
     CueOpts,
@@ -33,6 +34,7 @@ from ..services.subtitles.cue_builder import (
     remap_kept_words_to_output,
 )
 from ..services.subtitles.animated_overlay import OverlayStyle, render_overlay
+from ..services.subtitles.look_library import CaptionLookLibrary
 from ..services.subtitles.presets import load_presets
 from ..services.subtitles.srt_export import cues_to_srt
 from ..services.subtitles.word_sanitizer import sanitize_words
@@ -81,6 +83,53 @@ async def cues(req: CuesReq):
 async def presets():
     """Style presets for the panel's picker (built-ins; graphic imports later)."""
     return {"presets": load_presets()}
+
+
+def _look_library() -> CaptionLookLibrary:
+    from ..config import get_settings
+
+    return CaptionLookLibrary(get_settings().DATA_DIR / "caption_looks.sqlite3")
+
+
+def _look_operation(operation, *args, **kwargs):
+    try:
+        return operation(*args, **kwargs)
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (sqlite3.Error, OSError) as exc:
+        logger.exception("Caption look storage failed")
+        raise HTTPException(status_code=503, detail="Can't access the caption look library. Check EditFlow's data folder and try again.") from exc
+
+
+class CaptionLookImport(BaseModel):
+    looks: list[dict[str, Any]] = Field(max_length=1000)
+    restore: bool = False
+
+
+class CaptionLookDelete(BaseModel):
+    id: str = Field(min_length=1, max_length=85)
+
+
+@router.get("/looks")
+def caption_looks():
+    return {"looks": _look_operation(_look_library().list)}
+
+
+@router.post("/looks")
+def save_caption_look(look: dict[str, Any]):
+    return {"look": _look_operation(_look_library().save, look)}
+
+
+@router.post("/looks/import")
+def import_caption_looks(req: CaptionLookImport):
+    return _look_operation(_look_library().import_legacy, req.looks, restore=req.restore)
+
+
+@router.post("/looks/delete")
+def delete_caption_look(req: CaptionLookDelete):
+    if not _look_operation(_look_library().delete, req.id):
+        raise HTTPException(status_code=404, detail="Caption look not found.")
+    return {"deleted": req.id}
 
 
 class SrtReq(BaseModel):

@@ -242,6 +242,8 @@ function setupTestModule() {
       commitHexInput,
       commitPendingHexInputs,
       drawPreview,
+      layoutPreview,
+      previewContext: () => previewBuffer?.getContext("2d"),
       requestDraw,
       normalizeHex,
       setWords,
@@ -286,7 +288,7 @@ function setupTestModule() {
       { id: 'neon_glow', name: 'Neon Glow', style: { color: '#00f0ff', activeColor: '#ffffff', activeGlow: true, activeGlowColor: '#00f0ff' }, motion: {} },
     ],
     findPreset: (id) => (id === 'bold_yellow' ? { id, style: { color: '#ffffff', activeColor: '#ffd84d' }, motion: {} } : null),
-    getAllPresets: () => [],
+    loadUserPresets: () => [],
     saveUserPreset: () => {},
     deleteUserPreset: () => {},
     renderOverlay: async () => {},
@@ -329,12 +331,7 @@ function setupTestModule() {
     fontMetrics: () => ({ ascent: 60, descent: 20 }),
   });
 
-  // Configure canvas mock dimensions
-  const cv = env.root.querySelector('#cc-canvas');
-  if (cv) {
-    cv.width = 1080;
-    cv.height = 1920;
-  }
+  mod.layoutPreview();
 
   return { env, mod, deps };
 }
@@ -346,7 +343,7 @@ function setupTestModule() {
 test('SUITE 1.1: Paste standard 6-digit hex (#3b82f6) normalizes and updates swatch & state', () => {
   const { env, mod } = setupTestModule();
   const txt = env.root.querySelector('input.cc-hex-input[data-bind="style.color"]');
-  const swatch = env.root.querySelector('input.cc-color-swatch[data-bind="style.color"]');
+  const swatch = env.root.querySelector('button.cc-color-swatch[data-picker="style.color"]');
 
   assert.ok(txt, 'Text input for style.color must exist');
   assert.ok(swatch, 'Swatch for style.color must exist');
@@ -362,7 +359,7 @@ test('SUITE 1.1: Paste standard 6-digit hex (#3b82f6) normalizes and updates swa
 test('SUITE 1.2: Paste unhashed 6-digit hex (3b82f6) normalizes with prepended hash', () => {
   const { env, mod } = setupTestModule();
   const txt = env.root.querySelector('input.cc-hex-input[data-bind="style.color"]');
-  const swatch = env.root.querySelector('input.cc-color-swatch[data-bind="style.color"]');
+  const swatch = env.root.querySelector('button.cc-color-swatch[data-picker="style.color"]');
 
   txt.value = '3b82f6';
   txt.dispatchEvent(new MockDOMEvent('input', { bubbles: true }));
@@ -378,7 +375,7 @@ test('SUITE 1.2: Paste unhashed 6-digit hex (3b82f6) normalizes with prepended h
 test('SUITE 1.3: Paste 3-digit shorthand (#fff and fff) expands to 6-digit hex (#ffffff)', () => {
   const { env, mod } = setupTestModule();
   const txt = env.root.querySelector('input.cc-hex-input[data-bind="style.color"]');
-  const swatch = env.root.querySelector('input.cc-color-swatch[data-bind="style.color"]');
+  const swatch = env.root.querySelector('button.cc-color-swatch[data-picker="style.color"]');
 
   // Test #fff
   txt.value = '#fff';
@@ -388,7 +385,7 @@ test('SUITE 1.3: Paste 3-digit shorthand (#fff and fff) expands to 6-digit hex (
 
   // Test unhashed fff on activeColor
   const activeTxt = env.root.querySelector('input.cc-hex-input[data-bind="style.activeColor"]');
-  const activeSwatch = env.root.querySelector('input.cc-color-swatch[data-bind="style.activeColor"]');
+  const activeSwatch = env.root.querySelector('button.cc-color-swatch[data-picker="style.activeColor"]');
   assert.ok(activeTxt && activeSwatch);
 
   activeTxt.value = 'fff';
@@ -403,7 +400,7 @@ test('SUITE 1.3: Paste 3-digit shorthand (#fff and fff) expands to 6-digit hex (
 test('SUITE 1.4: Paste 8-digit hex with alpha (#3b82f680 and 3b82f680) extracts 6-digit color', () => {
   const { env, mod } = setupTestModule();
   const txt = env.root.querySelector('input.cc-hex-input[data-bind="style.color"]');
-  const swatch = env.root.querySelector('input.cc-color-swatch[data-bind="style.color"]');
+  const swatch = env.root.querySelector('button.cc-color-swatch[data-picker="style.color"]');
 
   // Hashed 8-digit
   txt.value = '#3b82f680';
@@ -424,7 +421,7 @@ test('SUITE 1.4: Paste 8-digit hex with alpha (#3b82f680 and 3b82f680) extracts 
 test('SUITE 1.5: Paste rgb(59, 130, 246) functional notation converts to #3b82f6', () => {
   const { env, mod } = setupTestModule();
   const txt = env.root.querySelector('input.cc-hex-input[data-bind="style.color"]');
-  const swatch = env.root.querySelector('input.cc-color-swatch[data-bind="style.color"]');
+  const swatch = env.root.querySelector('button.cc-color-swatch[data-picker="style.color"]');
 
   txt.value = 'rgb(59, 130, 246)';
   txt.dispatchEvent(new MockDOMEvent('input', { bubbles: true }));
@@ -438,7 +435,7 @@ test('SUITE 1.5: Paste rgb(59, 130, 246) functional notation converts to #3b82f6
 test('SUITE 1.6: Paste rgba(59, 130, 246, 0.5) converts to #3b82f6 ignoring alpha channel for hex', () => {
   const { env, mod } = setupTestModule();
   const txt = env.root.querySelector('input.cc-hex-input[data-bind="style.color"]');
-  const swatch = env.root.querySelector('input.cc-color-swatch[data-bind="style.color"]');
+  const swatch = env.root.querySelector('button.cc-color-swatch[data-picker="style.color"]');
 
   txt.value = 'rgba(59, 130, 246, 0.5)';
   txt.dispatchEvent(new MockDOMEvent('input', { bubbles: true }));
@@ -483,7 +480,7 @@ test('SUITE 1.8: Pasting across multiple color controls (stroke, shadow, backgro
     input.dispatchEvent(new MockDOMEvent('input', { bubbles: true }));
     input.dispatchEvent(new MockDOMEvent('blur', { bubbles: true }));
 
-    const swatch = env.root.querySelector(`input.cc-color-swatch[data-bind="${bind}"]`);
+    const swatch = env.root.querySelector(`button.cc-color-swatch[data-picker="${bind}"]`);
     assert.equal(swatch.value, expected, `Swatch for ${bind} must match`);
     assert.equal(input.value, expected, `Input for ${bind} must match`);
   }
@@ -624,7 +621,7 @@ test('SUITE 3.1: Sequential tab traversal (Style -> Motion -> Export -> Transcri
 
   // Back on Style tab, verify DOM inputs are reconstructed with exact color
   const restoredTxt = env.root.querySelector('input.cc-hex-input[data-bind="style.color"]');
-  const restoredSwatch = env.root.querySelector('input.cc-color-swatch[data-bind="style.color"]');
+  const restoredSwatch = env.root.querySelector('button.cc-color-swatch[data-picker="style.color"]');
   assert.equal(restoredTxt.value, '#a855f7');
   assert.equal(restoredSwatch.value, '#a855f7');
 });
@@ -706,9 +703,8 @@ test('SUITE 4.1: Text input edit synchronizes swatch, settings, and canvas previ
   mod.S.t = 0.25;
 
   const txt = env.root.querySelector('input.cc-hex-input[data-bind="style.color"]');
-  const swatch = env.root.querySelector('input.cc-color-swatch[data-bind="style.color"]');
-  const cv = env.root.querySelector('#cc-canvas');
-  const ctx = cv.getContext('2d');
+  const swatch = env.root.querySelector('button.cc-color-swatch[data-picker="style.color"]');
+  const ctx = mod.previewContext();
 
   // Set color via text input
   txt.value = '3b82f6';
@@ -719,7 +715,7 @@ test('SUITE 4.1: Text input edit synchronizes swatch, settings, and canvas previ
   mod.drawPreview();
 
   // Find fillText draw call for caption
-  const textWordCall = ctx._drawCalls.find((c) => c.type === 'fillText' && c.text === 'Empirical');
+  const textWordCall = ctx._drawCalls.findLast((c) => c.type === 'fillText' && c.text === 'Empirical');
   assert.ok(textWordCall, 'Canvas must have executed fillText calls for captions');
 
   const renderedColor = textWordCall.fillStyle;
@@ -737,25 +733,70 @@ test('SUITE 4.2: Swatch edit synchronizes text input, settings, and canvas previ
   mod.S.t = 0.25;
 
   const txt = env.root.querySelector('input.cc-hex-input[data-bind="style.color"]');
-  const swatch = env.root.querySelector('input.cc-color-swatch[data-bind="style.color"]');
-  const cv = env.root.querySelector('#cc-canvas');
-  const ctx = cv.getContext('2d');
+  const swatch = env.root.querySelector('button.cc-color-swatch[data-picker="style.color"]');
+  const ctx = mod.previewContext();
 
-  // Set color via swatch
-  swatch.value = '#eab308'; // yellow-500
-  swatch.dispatchEvent(new MockDOMEvent('input', { bubbles: true }));
+  swatch.dispatchEvent(new MockDOMEvent('click', { bubbles: true }));
+  const gold = env.root.querySelector('[data-pick-value="#ffea00"]');
+  assert.ok(gold, 'The swatch opens the in-panel palette');
+  gold.dispatchEvent(new MockDOMEvent('click', { bubbles: true }));
 
   mod.drawPreview();
 
-  const textWordCall = ctx._drawCalls.find((c) => c.type === 'fillText' && c.text === 'Empirical');
+  const textWordCall = ctx._drawCalls.findLast((c) => c.type === 'fillText' && c.text === 'Empirical');
   assert.ok(textWordCall, 'Canvas must execute fillText for caption words');
   const renderedColor = textWordCall.fillStyle;
 
   // Assert Quad-Lock
-  assert.equal(swatch.value, '#eab308');
-  assert.equal(txt.value, '#eab308');
-  assert.equal(mod.S.settings.style.color, '#eab308');
-  assert.equal(renderedColor, '#eab308');
+  assert.equal(swatch.value, '#ffea00');
+  assert.equal(txt.value, '#ffea00');
+  assert.equal(mod.S.settings.style.color, '#ffea00');
+  assert.equal(renderedColor, '#ffea00');
+});
+
+test('Style shows a labeled sample during a paused gap without changing the playhead or real captions', async () => {
+  const { env, mod } = setupTestModule();
+  const realScene = mod.S.scene;
+  mod.S.t = 3;
+  mod.S.bg = 'dark';
+  mod.S.zoom = 1.5;
+  mod.S.tab = 'motion';
+  mod.drawPreview();
+  const label = env.root.querySelector('#cc-preview-sample');
+  assert.ok(label.classList.contains('hidden'));
+
+  env.root.querySelector('[data-tab="style"]').dispatchEvent(new MockDOMEvent('click', { bubbles: true }));
+  assert.ok(!label.classList.contains('hidden'));
+  assert.equal(mod.S.scene, realScene);
+  assert.equal(mod.S.t, 3);
+  assert.equal(mod.S.bg, 'dark');
+  assert.equal(mod.S.zoom, 1.5);
+
+  mod.applyPreset('neon_glow');
+  await Promise.resolve();
+  assert.equal(mod.S.t, 3, 'Applying a look during a gap must not restart preview');
+  assert.ok(!label.classList.contains('hidden'));
+
+  mod.S.playing = true;
+  mod.drawPreview();
+  assert.ok(label.classList.contains('hidden'));
+});
+
+test('A failed redraw leaves the visible canvas untouched', () => {
+  const { env, mod, deps } = setupTestModule();
+  const canvas = env.root.querySelector('#cc-canvas');
+  const visible = canvas.getContext('2d');
+  let swaps = 0;
+  visible.drawImage = () => { swaps++; };
+  mod.drawPreview();
+  assert.equal(swaps, 1);
+  deps.drawFrame = () => { throw new Error('Simulated renderer failure'); };
+  mod.drawPreview();
+  assert.equal(swaps, 1);
+  assert.match(mod.S.status.text, /last good frame was kept/);
+  deps.drawFrame = R.drawFrame;
+  mod.drawPreview();
+  assert.equal(swaps, 2);
 });
 
 test('SUITE 4.3: Outline strokeColor synchronizes swatch, text input, settings, and canvas strokeStyle', () => {
@@ -763,9 +804,8 @@ test('SUITE 4.3: Outline strokeColor synchronizes swatch, text input, settings, 
   mod.S.settings.style.strokeWidth = 4; // enable outline
 
   const txt = env.root.querySelector('input.cc-hex-input[data-bind="style.strokeColor"]');
-  const swatch = env.root.querySelector('input.cc-color-swatch[data-bind="style.strokeColor"]');
-  const cv = env.root.querySelector('#cc-canvas');
-  const ctx = cv.getContext('2d');
+  const swatch = env.root.querySelector('button.cc-color-swatch[data-picker="style.strokeColor"]');
+  const ctx = mod.previewContext();
 
   txt.value = 'dc2626'; // red-600
   txt.dispatchEvent(new MockDOMEvent('input', { bubbles: true }));
@@ -788,9 +828,8 @@ test('SUITE 4.4: Active word glow color synchronizes with canvas shadowColor', (
   mod.S.t = 0.2; // time corresponding to first word active
 
   const txt = env.root.querySelector('input.cc-hex-input[data-bind="style.activeGlowColor"]');
-  const swatch = env.root.querySelector('input.cc-color-swatch[data-bind="style.activeGlowColor"]');
-  const cv = env.root.querySelector('#cc-canvas');
-  const ctx = cv.getContext('2d');
+  const swatch = env.root.querySelector('button.cc-color-swatch[data-picker="style.activeGlowColor"]');
+  const ctx = mod.previewContext();
 
   txt.value = '#00f0ff';
   txt.dispatchEvent(new MockDOMEvent('input', { bubbles: true }));
@@ -814,7 +853,7 @@ test('SUITE 4.4: Active word glow color synchronizes with canvas shadowColor', (
 test('SUITE 5.1: Character-by-character typing simulation (# -> 3 -> b -> 8 -> 2 -> f -> 6)', () => {
   const { env, mod } = setupTestModule();
   const txt = env.root.querySelector('input.cc-hex-input[data-bind="style.color"]');
-  const swatch = env.root.querySelector('input.cc-color-swatch[data-bind="style.color"]');
+  const swatch = env.root.querySelector('button.cc-color-swatch[data-picker="style.color"]');
 
   // Initial color is #ffffff
   assert.equal(mod.S.settings.style.color, '#ffffff');
@@ -855,7 +894,7 @@ test('SUITE 5.1: Character-by-character typing simulation (# -> 3 -> b -> 8 -> 2
 test('SUITE 5.2: High-frequency paste storm (500 rapid valid paste events)', () => {
   const { env, mod } = setupTestModule();
   const txt = env.root.querySelector('input.cc-hex-input[data-bind="style.color"]');
-  const swatch = env.root.querySelector('input.cc-color-swatch[data-bind="style.color"]');
+  const swatch = env.root.querySelector('button.cc-color-swatch[data-picker="style.color"]');
 
   const palette = [
     '#3b82f6', '3b82f6', '#fff', 'fff', '#3b82f680',
@@ -885,7 +924,7 @@ test('SUITE 5.2: High-frequency paste storm (500 rapid valid paste events)', () 
 test('SUITE 5.3: Adversarial interleaving of valid pastes and corrupt strings', () => {
   const { env, mod } = setupTestModule();
   const txt = env.root.querySelector('input.cc-hex-input[data-bind="style.color"]');
-  const swatch = env.root.querySelector('input.cc-color-swatch[data-bind="style.color"]');
+  const swatch = env.root.querySelector('button.cc-color-swatch[data-picker="style.color"]');
 
   const sequence = [
     { input: '#3b82f6', expect: '#3b82f6' },

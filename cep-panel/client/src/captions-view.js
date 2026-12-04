@@ -17,7 +17,7 @@ import { isExtendScriptAvailable, callExtendScript } from './extendscript.js';
 import * as M from './captions/model.js';
 import { drawFrame, STYLE_DEFAULTS, normalizeHex as _importedNormalizeHex } from './captions/render.js';
 import { BUNDLED, ensureFont, makeMeasurer, listSystemFonts, injectFontStyles, weightName } from './captions/fonts.js';
-import { PRESETS, findPreset, getAllPresets, saveUserPreset, deleteUserPreset } from './captions/presets.js';
+import { PRESETS, loadUserPresets } from './captions/presets.js';
 import { renderOverlay } from './captions/export.js';
 import { SAFE_ZONES, drawSafeZones } from './captions/safe-zones.js';
 import { getEmojiSuggestion, findAllSuggestions } from './captions/emojis.js';
@@ -98,6 +98,17 @@ let root = null;
 let rafId = 0;
 let lastTick = 0;
 let saveTimer = 0;
+let libraryLooks = loadUserPresets();
+let libraryRequest = null;
+let legacyMigrated = false;
+let pendingLook = null;
+let lookMutation = false;
+let pickerPath = null;
+let previewBuffer = null;
+let previewSize = null;
+let previewFault = '';
+let styleSample = null;
+const lookGroups = ['style', 'motion', 'layout', 'grouping', 'timing'];
 
 /* ── tiny helpers ─────────────────────────────────────────────── */
 
@@ -126,6 +137,7 @@ function fmtNum(v) { return Math.round(Number(v) * 100) / 100; }
 function deepMerge(base, over) {
   const out = Object.assign({}, base);
   for (const k of Object.keys(over || {})) {
+    if (k === '__proto__' || k === 'prototype' || k === 'constructor') continue;
     const b = base ? base[k] : undefined, o = over[k];
     out[k] = (b && typeof b === 'object' && !Array.isArray(b) && o && typeof o === 'object') ? deepMerge(b, o) : o;
   }
@@ -214,6 +226,122 @@ function saveSettingsSoon() {
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(S.settings)); } catch (_) { /* quota */ }
   }, 250);
 }
+
+function findPreset(id) {
+  return PRESETS.find((preset) => preset.id === id) || libraryLooks.find((preset) => preset.id === id);
+}
+
+function reloadLookLibrary() {
+  if (libraryRequest) return libraryRequest;
+  libraryRequest = (async () => {
+    try {
+      const imported = !legacyMigrated && loadUserPresets().filter((look) => look && typeof look === 'object' && !Array.isArray(look));
+      const result = imported && imported.length
+        ? await apiPost('/api/captions/looks/import', { looks: imported })
+        : await apiGet('/api/captions/looks');
+      libraryLooks = result.looks;
+      legacyMigrated = true;
+      if (S.tab === 'style' && !pickerPath && !document.activeElement?.matches('.cc-hex-input')) renderBody();
+      if (result.skipped) setStatus(`${result.skipped} older looks couldn't be imported. Their original entries were kept.`, 'error');
+      return true;
+    } catch (err) {
+      if (S.tab === 'style' || lookMutation) setStatus(`Couldn't load shared looks: ${formatUserError(err)}.`, 'error');
+      return false;
+    } finally {
+      libraryRequest = null;
+    }
+  })();
+  return libraryRequest;
+}
+
+function currentLook(name) {
+  const settings = {};
+  lookGroups.forEach((group) => { settings[group] = S.settings[group]; });
+  return JSON.parse(JSON.stringify({ name, ...settings }));
+}
+
+async function saveLook() {
+  if (lookMutation) return;
+  commitPendingHexInputs();
+  const name = (prompt('Name this look (available in every project):', pendingLook?.name || 'My Look') || '').trim();
+  if (!name) return;
+  const snapshot = currentLook(name);
+  if (!pendingLook || JSON.stringify(snapshot) !== JSON.stringify(currentLookData(pendingLook))) {
+    const random = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    pendingLook = { ...snapshot, id: `user_${random}` };
+  }
+  lookMutation = true;
+  try {
+    if (libraryRequest) await libraryRequest;
+    const { look } = await apiPost('/api/captions/looks', pendingLook, { timeoutMs: 5000 });
+    if (!look || look.id !== pendingLook.id) throw new Error('No matching save receipt.');
+    libraryLooks = libraryLooks.filter((item) => item.id !== look.id).concat(look);
+    pendingLook = null;
+    if (JSON.stringify(currentLook(name)) === JSON.stringify(snapshot)) {
+      S.settings.preset = look.id;
+      saveSettingsSoon();
+    }
+    if (S.tab === 'style' && !pickerPath && !document.activeElement?.matches('.cc-hex-input')) renderBody();
+    setStatus(`Saved "${name}" to Shared Looks.`, 'ok');
+  } catch (err) {
+    setStatus(`Could not confirm the save: ${formatUserError(err)}. Retry or use Back Up Look.`, 'error');
+  } finally {
+    lookMutation = false;
+  }
+}
+
+function currentLookData({ id, ...look }) { return look; }
+
+function backUpLook() {
+  commitPendingHexInputs();
+  const selected = findPreset(S.settings.preset);
+  const look = pendingLook || { ...currentLook(selected?.name || 'Recovered Caption Look'), ...(selected?.isUser ? { id: selected.id } : {}) };
+  const url = URL.createObjectURL(new Blob([JSON.stringify({ version: 1, looks: [look] }, null, 2)], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `${look.name.replace(/[^\w-]+/g, '-').slice(0, 64) || 'caption'}-look.json`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+async function restoreLook(file) {
+  if (lookMutation) return;
+  lookMutation = true;
+  try {
+    if (file.size > 1024 * 1024) throw new Error('The backup file is too large.');
+    const payload = JSON.parse(await file.text());
+    if (payload.version !== 1 || !Array.isArray(payload.looks) || !payload.looks.length) throw new Error('Choose an EditFlow look backup.');
+    if (libraryRequest) await libraryRequest;
+    const result = await apiPost('/api/captions/looks/import', { looks: payload.looks, restore: true });
+    libraryLooks = result.looks;
+    if (S.tab === 'style') renderBody();
+    setStatus(result.skipped ? 'Some look entries were invalid. Check Shared Looks for the imported entries.' : result.imported ? 'Look restored to Shared Looks.' : 'This look was already imported.', result.skipped ? 'error' : 'ok');
+  } catch (err) {
+    setStatus(`Couldn't restore the look: ${formatUserError(err)}.`, 'error');
+  } finally {
+    lookMutation = false;
+  }
+}
+
+async function deleteLook(id) {
+  if (!id || lookMutation || !confirm('Delete this look from Shared Looks?')) return;
+  lookMutation = true;
+  try {
+    if (libraryRequest) await libraryRequest;
+    const result = await apiPost('/api/captions/looks/delete', { id });
+    if (result.deleted !== id) throw new Error('No matching delete receipt.');
+    libraryLooks = libraryLooks.filter((item) => item.id !== id);
+    if (S.settings.preset === id) { S.settings.preset = 'custom'; saveSettingsSoon(); }
+    if (S.tab === 'style') renderBody();
+    setStatus('Look deleted from Shared Looks.', 'info');
+  } catch (err) {
+    setStatus(`Could not confirm deletion: ${formatUserError(err)}.`, 'error');
+  } finally {
+    lookMutation = false;
+  }
+}
 function wordsKey() { return WORDS_KEY + (S.seq && S.seq.id ? S.seq.id : 'default'); }
 function audioKey() { return AUDIO_KEY + (S.seq && S.seq.id ? S.seq.id : 'default'); }
 function saveWords() {
@@ -287,7 +415,7 @@ function effSettings() {
 
 /* ── scene ────────────────────────────────────────────────────── */
 
-async function rebuildScene() {
+async function rebuildScene({ preserveTime = false } = {}) {
   const gen = ++S.sceneGen;
   const eff = effSettings();
   const key = eff.style.fontFamily + '|' + eff.style.fontWeight;
@@ -303,7 +431,7 @@ async function rebuildScene() {
     width: S.seq.width, height: S.seq.height, fps: S.seq.fps,
     measure: ms.measure, fontMetrics: ms.fontMetrics,
   });
-  if (S.t > S.scene.duration) S.t = 0;
+  if (!preserveTime && S.t > S.scene.duration) S.t = 0;
   requestDraw();
   updateTransport();
   if (S.tab === 'transcript') renderTranscriptList();
@@ -312,7 +440,7 @@ async function rebuildScene() {
 let sceneTimer = 0;
 function scheduleScene() {
   clearTimeout(sceneTimer);
-  sceneTimer = setTimeout(() => { rebuildScene(); }, 16);
+  sceneTimer = setTimeout(() => { rebuildScene({ preserveTime: true }).catch((err) => reportPreviewError(err, 'Could not rebuild captions')); }, 16);
 }
 
 /* ── open / close ─────────────────────────────────────────────── */
@@ -338,7 +466,10 @@ function openCaptions() {
     renderShell();
     bindEvents();
     loadWords();
-    listSystemFonts(apiGet).then((f) => { S.systemFonts = f; if (S.tab === 'style') renderBody(); });
+    listSystemFonts(apiGet).then((f) => {
+      S.systemFonts = f;
+      if (S.tab === 'style' && !pickerPath && !document.activeElement?.matches('.cc-hex-input')) renderBody();
+    });
     window.addEventListener('editflow:ws', onWsMessage);
     renderBody();
     refreshSequence(true);
@@ -346,11 +477,13 @@ function openCaptions() {
     renderBody();
     refreshSequence(false);
   }
+  if (!lookMutation) reloadLookLibrary();
 }
 
 function closeCaptions() {
   const view = document.getElementById('captions-view');
   if (view) view.classList.add('hidden');
+  pickerPath = null;
   setPlaying(false);
   if (S.audio) {
     try { S.audio.pause(); } catch (_) {}
@@ -455,7 +588,7 @@ function renderShell() {
       <button class="cc-icon-btn" data-act="close" title="Close captions">${icon('close')}</button>
     </div>
     <div class="cc-stage" id="cc-stage">
-      <div class="cc-canvas-wrap" id="cc-canvas-wrap"><canvas id="cc-canvas"></canvas></div>
+      <div class="cc-canvas-wrap" id="cc-canvas-wrap"><canvas id="cc-canvas"></canvas><span class="cc-preview-sample hidden" id="cc-preview-sample">Style sample</span></div>
     </div>
     <div class="cc-stage-resizer" id="cc-stage-resizer" title="Drag up or down to resize preview"></div>
     <div class="cc-transport">
@@ -483,7 +616,8 @@ function renderShell() {
     <div class="cc-status hidden" id="cc-status"></div>
     <div class="cc-footer" id="cc-footer"></div>
     <audio id="cc-audio" preload="auto" style="display:none"></audio>
-    <input type="file" id="cc-file" accept="audio/*,video/*" class="hidden">`;
+    <input type="file" id="cc-file" accept="audio/*,video/*" class="hidden">
+    <input type="file" id="cc-look-file" accept="application/json,.json" class="hidden">`;
   if (window.ResizeObserver) {
     let lastW = 0;
     new ResizeObserver((entries) => {
@@ -573,8 +707,7 @@ function layoutPreview() {
 
   cv.style.width = dispW + 'px';
   cv.style.height = dispH + 'px';
-  cv.width = Math.round(dispW * dpr);
-  cv.height = Math.round(dispH * dpr);
+  previewSize = [Math.max(1, Math.round(dispW * dpr)), Math.max(1, Math.round(dispH * dpr))];
 
   const zEl = $('#cc-zoom-val');
   if (zEl) zEl.textContent = zoom === 1.0 ? 'Fit' : `${Math.round(zoom * 100)}%`;
@@ -694,12 +827,52 @@ function requestDraw() {
   requestAnimationFrame(() => { drawQueued = false; drawPreview(); });
 }
 
-let checker = null;
 function drawPreview() {
   const cv = $('#cc-canvas');
-  if (!cv || !S.previewOpen || !cv.width) return;
-  const ctx = cv.getContext('2d');
-  const W = cv.width, H = cv.height;
+  if (!cv || !S.previewOpen || !previewSize) return;
+  const [width, height] = previewSize;
+  if (!previewBuffer) previewBuffer = document.createElement('canvas');
+  if (previewBuffer.width !== width || previewBuffer.height !== height) {
+    previewBuffer.width = width;
+    previewBuffer.height = height;
+  }
+  const ctx = previewBuffer.getContext('2d');
+  try {
+    const sample = paintPreview(ctx, width, height);
+    const visible = cv.getContext('2d');
+    if (cv.width !== width || cv.height !== height) { cv.width = width; cv.height = height; }
+    visible.drawImage(previewBuffer, 0, 0);
+    $('#cc-preview-sample')?.classList.toggle('hidden', !sample);
+    if (previewFault && S.status?.text === previewFault) setStatus(null);
+    previewFault = '';
+  } catch (err) {
+    previewBuffer = null;
+    reportPreviewError(err, 'Could not redraw the caption preview');
+  }
+}
+
+function reportPreviewError(err, action) {
+  const message = `${action}. The last good frame was kept. ${formatUserError(err)}`;
+  if (previewFault === message) return;
+  previewFault = message;
+  setStatus(message, 'error');
+  console.warn('[Captions]', message, err);
+}
+
+function styleSampleFrame(eff) {
+  const key = JSON.stringify([S.seq.width, S.seq.height, S.seq.fps, eff]);
+  if (!styleSample || styleSample.key !== key) {
+    const words = SAMPLE.map(([text, start, end], index) => ({ id: index, text, start, end, emphasis: index === 2 }));
+    const measure = makeMeasurer(eff.style, 'Make every word count');
+    const scene = M.buildScene(words, eff, { width: S.seq.width, height: S.seq.height, fps: S.seq.fps,
+      measure: measure.measure, fontMetrics: measure.fontMetrics });
+    const cap = scene.captions[0];
+    styleSample = { key, scene, time: cap ? (cap.tIn + cap.tOut) / 2 : 0 };
+  }
+  return styleSample;
+}
+
+function paintPreview(ctx, W, H) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   if (S.bg === 'frame' && S.bgImage && S.bgImage.complete && S.bgImage.naturalWidth) {
     const im = S.bgImage, s = Math.max(W / im.naturalWidth, H / im.naturalHeight);
@@ -708,22 +881,21 @@ function drawPreview() {
     ctx.fillStyle = '#101010';
     ctx.fillRect(0, 0, W, H);
   } else {
-    if (!checker) {
-      const c = document.createElement('canvas');
-      c.width = c.height = 32;
-      const x = c.getContext('2d');
-      x.fillStyle = '#2b2b2b'; x.fillRect(0, 0, 32, 32);
-      x.fillStyle = '#363636'; x.fillRect(0, 0, 16, 16); x.fillRect(16, 16, 16, 16);
-      checker = ctx.createPattern(c, 'repeat');
+    if (!ctx.previewPattern) {
+      const tile = document.createElement('canvas');
+      tile.width = tile.height = 32;
+      const tileContext = tile.getContext('2d');
+      tileContext.fillStyle = '#2b2b2b'; tileContext.fillRect(0, 0, 32, 32);
+      tileContext.fillStyle = '#363636'; tileContext.fillRect(0, 0, 16, 16); tileContext.fillRect(16, 16, 16, 16);
+      ctx.previewPattern = ctx.createPattern(tile, 'repeat');
     }
-    ctx.fillStyle = checker;
+    ctx.fillStyle = ctx.previewPattern || '#2b2b2b';
     ctx.fillRect(0, 0, W, H);
   }
-  try {
-    if (S.scene) drawFrame(ctx, S.scene, effSettings(), S.t, { scale: W / ((S.seq && S.seq.width) || 1080), clear: false });
-  } catch (err) {
-    console.error('[Captions] drawPreview drawFrame error:', err);
-  }
+  const useSample = S.tab === 'style' && !S.playing && (!S.scene || !M.activeCaptions(S.scene, S.t).length);
+  const eff = effSettings();
+  const frame = useSample ? styleSampleFrame(eff) : { scene: S.scene, time: S.t };
+  if (frame.scene) drawFrame(ctx, frame.scene, eff, frame.time, { scale: W / S.seq.width, clear: false, throwOnError: true });
   if (S.safe !== 'off' && (S.safe === 'title' || S.seq.height > S.seq.width)) drawSafeZones(ctx, W, H, S.safe);
   if (S.drag || S.hoverBox) {
     const lay = S.settings.layout, k = W / S.seq.width;
@@ -754,7 +926,7 @@ function drawPreview() {
     ctx.fillRect(cx - thw / 2, cy + bh / 2 - thh / 2, thw, thh);
     ctx.restore();
   }
-  if (!S.words.length) {
+  if (!S.words.length && !useSample) {
     const dpr = window.devicePixelRatio || 1;
     ctx.fillStyle = 'rgba(255,255,255,.55)';
     ctx.font = `${Math.round(12 * dpr)}px "Segoe UI", sans-serif`;
@@ -762,6 +934,7 @@ function drawPreview() {
     ctx.fillText('Your captions preview here', W / 2, H / 2);
     ctx.textAlign = 'left';
   }
+  return useSample;
 }
 
 /* ── audio player & playback sync ────────────────────────────── */
@@ -877,6 +1050,7 @@ function setPlaying(on) {
 
   // When stopping: ALWAYS pause audio and stop RAF, even if S.playing was already false
   if (!next) {
+    const wasPlaying = S.playing;
     S.playing = false;
     if (S.audio) {
       try { S.audio.pause(); } catch (_) {}
@@ -888,6 +1062,7 @@ function setPlaying(on) {
     lastTick = 0;
     const b = $('[data-act="play"]');
     if (b) b.innerHTML = icon('play');
+    if (wasPlaying) requestDraw();
     return;
   }
 
@@ -940,7 +1115,7 @@ function updateTransport() {
   const tEl = $('#cc-time'), dEl = $('#cc-dur'), sc = $('#cc-scrub');
   if (tEl) tEl.textContent = fmtTime(S.t);
   if (dEl) dEl.textContent = fmtTime(dur);
-  if (sc && document.activeElement !== sc) { sc.max = String(dur || 1); sc.value = String(S.t); }
+  if (sc && document.activeElement !== sc) { sc.max = String(Math.max(dur, S.t) || 1); sc.value = String(S.t); }
 }
 let lastPlayingWord = -1;
 function highlightPlayingWord() {
@@ -1044,6 +1219,7 @@ function renderBody() {
   if (!root || !$('#cc-body')) return;
   $$('.cc-tab').forEach((b) => b.classList.toggle('cc-active', b.dataset.tab === S.tab));
   const body = $('#cc-body');
+  pickerPath = null;
   const scroll = body.scrollTop;
   if (S.tab === 'transcript') body.innerHTML = tabTranscript();
   else if (S.tab === 'style') body.innerHTML = tabStyle();
@@ -1054,6 +1230,7 @@ function renderBody() {
   if (S.tab === 'style') drawPresetTiles();
   if (S.tab === 'motion') drawMotionTiles();
   updateFooter();
+  requestDraw();
 }
 
 /* ── controls (declarative: data-bind + one handler) ──────────── */
@@ -1092,11 +1269,41 @@ function ctlColor(path, label) {
   const hex = normalizeHex(raw, '#ffffff');
   return `<div class="cc-color cc-color-group">
     <div class="cc-color-ctrl">
-      <input type="color" class="cc-color-swatch" value="${esc(hex)}" data-bind="${path}" data-kind="color" aria-label="${esc(label)} color swatch">
+      <button type="button" class="cc-color-swatch" data-picker="${path}" value="${hex}" style="background:${hex}" aria-expanded="false" aria-label="Pick ${esc(label)} color"></button>
       <input type="text" class="cc-hex-input cc-color-hex" value="${esc(hex)}" data-bind="${path}" data-kind="hex" maxlength="24" spellcheck="false" autocomplete="off" aria-label="${esc(label)} hex code" placeholder="#FFFFFF">
     </div>
     <span class="cc-color-lbl">${label}</span>
+    <div class="cc-picker hidden" data-picker-box="${path}" role="group" aria-label="${esc(label)} color picker"></div>
   </div>`;
+}
+
+function closePicker(returnFocus) {
+  if (!pickerPath) return;
+  const trigger = $(`[data-picker="${pickerPath}"]`);
+  const box = $(`[data-picker-box="${pickerPath}"]`);
+  pickerPath = null;
+  box?.classList.add('hidden');
+  trigger?.setAttribute('aria-expanded', 'false');
+  if (returnFocus) trigger?.focus();
+}
+
+function togglePicker(trigger) {
+  const path = trigger.dataset.picker;
+  if (pickerPath === path) { closePicker(true); return; }
+  closePicker(false);
+  const box = $(`[data-picker-box="${path}"]`);
+  const hex = normalizeHex(getPath(S.settings, path));
+  const palette = ['#ffffff', '#000000', '#ff0000', '#ff9f00', '#ffea00', '#22c55e', '#00e5ff', '#378ef0', '#863dff', '#ff4d9d'];
+  box.innerHTML = `<div class="cc-picker-palette">${palette.map((color) => `<button type="button" data-pick-value="${color}" style="background:${color}" aria-label="Select ${color}"></button>`).join('')}</div>
+    ${['Red', 'Green', 'Blue'].map((channel, index) => `<label>${channel}<input type="range" min="0" max="255" step="1" value="${parseInt(hex.slice(1 + index * 2, 3 + index * 2), 16)}" data-picker-channel></label>`).join('')}`;
+  pickerPath = path;
+  box.classList.remove('hidden');
+  trigger.setAttribute('aria-expanded', 'true');
+  const bounds = trigger.getBoundingClientRect();
+  const panel = root.getBoundingClientRect();
+  box.style.left = `${Math.max(panel.left + 6, Math.min(bounds.left, panel.right - box.offsetWidth - 6))}px`;
+  box.style.top = `${Math.max(panel.top + 6, bounds.bottom + box.offsetHeight + 6 < panel.bottom ? bounds.bottom + 4 : bounds.top - box.offsetHeight - 4)}px`;
+  box.querySelector('button').focus();
 }
 function section(title, inner, extra) {
   return `<section class="cc-sec"><h4>${title}${extra || ''}</h4>${inner}</section>`;
@@ -1599,7 +1806,7 @@ function weightsFor(family) {
 function tabStyle() {
   const st = S.settings.style;
   const ws = weightsFor(st.fontFamily);
-  const allPresets = getAllPresets();
+  const allPresets = [...PRESETS, ...libraryLooks.filter((look) => look && /^user_[\w-]+$/.test(look.id))];
   const tiles = allPresets.map((p) => {
     const tileBody = `<button class="cc-tile${S.settings.preset === p.id ? ' cc-on' : ''}" data-preset="${p.id}" title="Apply the ${esc(p.name)} look">
       <canvas class="cc-tile-cv" data-tile="${p.id}"></canvas><span>${esc(p.name)}</span></button>`;
@@ -1614,8 +1821,12 @@ function tabStyle() {
 
   const lookExtra = `
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-      <span style="font-size:11px; font-weight:600; color:var(--cc-dim, #aaa);">PRESETS${S.settings.preset === 'custom' ? ' · customised' : ''}</span>
-      <button class="cc-btn cc-small" data-act="save-user-preset" title="Save your current look as a reusable preset" style="padding:2px 8px; font-size:11px; height:24px;">+ Save Look</button>
+      <span class="cc-dim">Shared Looks · all projects${S.settings.preset === 'custom' ? ' · customised' : ''}</span>
+    </div>
+    <div class="cc-look-actions">
+      <button class="cc-btn cc-small" data-act="save-user-preset">+ Save Look</button>
+      <button class="cc-btn cc-small" data-act="backup-look">Back Up Look</button>
+      <button class="cc-btn cc-small" data-act="restore-look">Restore Look</button>
     </div>`;
 
   return `
@@ -2065,7 +2276,16 @@ async function exportSrt(placeTrack) {
 function applyPreset(id) {
   const p = findPreset(id);
   if (!p) return;
-  S.settings.style = Object.assign({}, S.settings.style, p.style);
+  if (p.isUser) {
+    lookGroups.forEach((group) => { S.settings[group] = deepMerge(DEFAULTS[group], p[group]); });
+    const colors = S.settings.style.speakerColors;
+    S.settings.style.speakerColors = Array.isArray(colors) ? [...colors] : [...STYLE_DEFAULTS.speakerColors];
+  } else {
+    S.settings.style = Object.assign({}, S.settings.style, p.style);
+    S.settings.motion = Object.assign({}, M.MOTION_DEFAULTS, p.motion);
+    if (p.grouping) S.settings.grouping = Object.assign({}, S.settings.grouping, p.grouping);
+    if (p.layout) S.settings.layout = Object.assign({}, S.settings.layout, p.layout);
+  }
   const colorProps = [
     'color', 'activeColor', 'emphasisColor', 'pillColor',
     'strokeColor', 'shadowColor', 'bgColor', 'hlBoxColor',
@@ -2079,13 +2299,10 @@ function applyPreset(id) {
       normalizeHex(c, (STYLE_DEFAULTS.speakerColors && STYLE_DEFAULTS.speakerColors[i]) || '#ffffff')
     );
   }
-  S.settings.motion = Object.assign({}, M.MOTION_DEFAULTS, p.motion);
-  if (p.grouping) S.settings.grouping = Object.assign({}, S.settings.grouping, p.grouping);
-  if (p.layout) S.settings.layout = Object.assign({}, S.settings.layout, p.layout);
   S.settings.preset = id;
   saveSettingsSoon();
   renderBody();
-  rebuildScene();
+  rebuildScene({ preserveTime: true }).catch((err) => reportPreviewError(err, 'Could not apply the caption look'));
 }
 
 /* ── events ───────────────────────────────────────────────────── */
@@ -2212,6 +2429,19 @@ function syncColorControls(path, norm, excludeEl) {
   $$(`.cc-hex-input[data-bind="${path}"], input[data-kind="hex"][data-bind="${path}"], input[data-kind="color-hex"][data-bind="${path}"]`).forEach((txt) => {
     if (txt !== excludeEl) txt.value = norm;
   });
+  $$(`[data-picker="${path}"]`).forEach((swatch) => { swatch.value = norm; swatch.style.backgroundColor = norm; });
+  $$(`[data-picker-box="${path}"] [data-picker-channel]`).forEach((channel, index) => {
+    channel.value = parseInt(norm.slice(1 + index * 2, 3 + index * 2), 16);
+  });
+}
+
+function applyControlColor(path, value, excludeEl) {
+  const norm = normalizeHex(value, null);
+  if (!norm) return;
+  syncColorControls(path, norm, excludeEl);
+  if (getPath(S.settings, path) === norm) return;
+  setPath(S.settings, path, norm);
+  onSetting(path);
 }
 
 function onBoundInput(el) {
@@ -2220,22 +2450,12 @@ function onBoundInput(el) {
   if (!path) return;
 
   if (kind === 'hex' || kind === 'color-hex') {
-    const raw = el.value.trim();
-    const norm = normalizeHex(raw, null);
-    if (!norm) return;
-    syncColorControls(path, norm, el);
-    if (getPath(S.settings, path) === norm) return;
-    setPath(S.settings, path, norm);
-    onSetting(path);
+    applyControlColor(path, el.value, el);
     return;
   }
 
   if (kind === 'color') {
-    const norm = normalizeHex(el.value, '#ffffff');
-    syncColorControls(path, norm, el);
-    if (getPath(S.settings, path) === norm) return;
-    setPath(S.settings, path, norm);
-    onSetting(path);
+    applyControlColor(path, el.value, el);
     return;
   }
 
@@ -2327,6 +2547,13 @@ function bindEvents() {
   });
   root.addEventListener('input', (e) => {
     const el = e.target;
+    if (el.hasAttribute('data-picker-channel')) {
+      const box = el.closest('[data-picker-box]');
+      if (!box) return;
+      const hex = '#' + $$('[data-picker-channel]', box).map((channel) => Number(channel.value).toString(16).padStart(2, '0')).join('');
+      applyControlColor(box.dataset.pickerBox, hex);
+      return;
+    }
     if (el.id === 'cc-scrub') { setPlaying(false); seek(parseFloat(el.value) || 0); return; }
     if (el.dataset && el.dataset.chapterField === 'title') {
       const idx = Number(el.dataset.idx);
@@ -2342,6 +2569,7 @@ function bindEvents() {
     const el = e.target;
     if (el.id === 'cc-safe') { S.safe = el.value; requestDraw(); return; }
     if (el.id === 'cc-file') { const f = el.files && el.files[0]; el.value = ''; if (f) transcribeFile(f); return; }
+    if (el.id === 'cc-look-file') { const file = el.files[0]; el.value = ''; if (file) restoreLook(file); return; }
     if (el.id === 'cc-use-in-out') { S.useInOut = el.checked; renderBody(); return; }
     if (el.dataset && el.dataset.bind) onBoundInput(el);   // older CEF fires only change for some inputs
   });
@@ -2357,6 +2585,15 @@ function bindEvents() {
   root.addEventListener('click', (e) => {
     commitPendingHexInputs();
     const t = e.target;
+    const picker = t.closest('[data-picker]');
+    if (picker) { togglePicker(picker); return; }
+    const pickerBox = t.closest('[data-picker-box]');
+    if (pickerBox) {
+      const swatch = t.closest('[data-pick-value]');
+      if (swatch) { applyControlColor(pickerBox.dataset.pickerBox, swatch.dataset.pickValue); closePicker(true); }
+      return;
+    }
+    closePicker(false);
     const tab = t.closest('[data-tab]');
     if (tab) {
       commitPendingHexInputs();
@@ -2367,6 +2604,7 @@ function bindEvents() {
         return;
       }
       renderBody();
+      if (S.tab === 'style' && !lookMutation) reloadLookLibrary();
       return;
     }
     const seg = t.closest('.cc-seg button');
@@ -2408,6 +2646,7 @@ function bindEvents() {
   });
   root.addEventListener('keydown', (e) => {
     const el = e.target;
+    if (e.key === 'Escape' && pickerPath) { e.preventDefault(); closePicker(true); return; }
     if (el.id === 'cc-w-edit') {
       if (e.key === 'Enter') { e.preventDefault(); commitEdit(el.value); }
       else if (e.key === 'Escape') { S.editing = -1; renderTranscriptList(); }
@@ -2698,33 +2937,10 @@ function onAction(act, el) {
       }
       break;
     }
-    case 'save-user-preset': {
-      const name = (prompt('Enter a name for this custom preset:', 'My Look') || '').trim();
-      if (!name) break;
-      const created = saveUserPreset({
-        name,
-        style: S.settings.style,
-        motion: S.settings.motion,
-        grouping: S.settings.grouping,
-        layout: S.settings.layout,
-      });
-      if (created) {
-        S.settings.preset = created.id;
-        renderBody();
-        setStatus(`Saved preset "${name}"!`, 'ok');
-      }
-      break;
-    }
-    case 'del-preset': {
-      const id = el && el.dataset.id;
-      if (id && confirm('Delete this custom preset?')) {
-        deleteUserPreset(id);
-        if (S.settings.preset === id) S.settings.preset = 'clean';
-        renderBody();
-        setStatus('Preset deleted.', 'info');
-      }
-      break;
-    }
+    case 'save-user-preset': saveLook(); break;
+    case 'backup-look': backUpLook(); break;
+    case 'restore-look': $('#cc-look-file').click(); break;
+    case 'del-preset': deleteLook(el?.dataset.id); break;
     case 'w-cut': {
       const w = S.words[S.sel];
       if (w) executeTimelineRippleCut([{ start: w.start, end: w.end, label: w.text }], `Cut "${w.text}"`);

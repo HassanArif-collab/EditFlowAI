@@ -32,6 +32,19 @@ Read `ready`, `bridge`, `entrypoints`, `installation` and `export_capabilities`.
 completed export. Installation/version probes are cached; edit commands check
 live target identity separately. Use `doctor --refresh` after an installation change.
 
+## Reuse caption looks between projects
+
+In **Captions → Style**, use **Save Look** and wait for the confirmation. The look
+appears under **Shared Looks** in other projects using the same EditFlow backend.
+It stores caption styling, motion, layout, grouping, and timing settings. Your
+transcript and the captions already placed in Premiere belong to their sequence.
+
+EditFlow imports saved looks it can still read from the panel's older local
+storage. Use **Back Up Look** to keep a portable JSON copy and **Restore Look** to
+load it, including on another computer. The shared library file is
+`caption_looks.sqlite3` in the backend data directory. While paused in a gap,
+Style can show a labeled sample; that sample is excluded from the timeline and export.
+
 ## Select a project and read its context
 
 ```powershell
